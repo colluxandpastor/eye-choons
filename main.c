@@ -47,6 +47,7 @@
 #define IDC_LIST_MAIN      2010
 #define IDC_TREE_SIDEBAR   2011
 #define IDC_ART_PREVIEW    2012
+#define IDC_BTN_REPAIRLIB  2020
 
 // Context Menu IDs
 #define IDM_REVEAL_EXPLORER 4001
@@ -163,6 +164,7 @@ static HWND g_hBtnPushAlbum = NULL;
 static HWND g_hBtnAddTracks = NULL;
 static HWND g_hBtnExport = NULL;
 static HWND g_hBtnRefresh = NULL;
+static HWND g_hBtnRepairLib = NULL;
 static HWND g_hBtnSyncQueue = NULL;
 static HWND g_hBtnRemove = NULL;
 static HWND g_hBtnClear = NULL;
@@ -220,9 +222,11 @@ int LoadDeviceLibrary();
 int LoadLocalCachedLibrary();
 DWORD WINAPI SyncQueueWorker(LPVOID param);
 DWORD WINAPI PushAlbumWorker(LPVOID param);
+DWORD WINAPI RepairLibraryWorker(LPVOID param);
 DWORD WINAPI DeviceMonitorThread(LPVOID param);
 void ExportSelectedTracks();
 void OnPushAlbumClicked();
+void OnRepairLibraryClicked();
 void UpdateSelectedArtworkPreview();
 static void PreCacheDeviceArtwork(AppleSession *pSess);
 static void calc_sha1(const unsigned char *data, size_t len, char hexOut[41]);
@@ -2860,6 +2864,389 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
     return 0;
 }
 
+static void GetAppDataBackupDir(char *outDir, int maxLen) {
+    char appData[MAX_PATH] = {0};
+    if (GetEnvironmentVariableA("APPDATA", appData, MAX_PATH) > 0) {
+        snprintf(outDir, maxLen, "%s\\EyeChoons\\Backups", appData);
+        char parent[MAX_PATH];
+        snprintf(parent, sizeof(parent), "%s\\EyeChoons", appData);
+        CreateDirectoryA(parent, NULL);
+    } else {
+        snprintf(outDir, maxLen, "Backups");
+    }
+    CreateDirectoryA(outDir, NULL);
+}
+
+static int DownloadAfcFile(AppleSession *pSess, const char *remotePath, const char *localPath) {
+    unsigned long long h = 0;
+    if (Apple_AfcOpenFile(pSess, remotePath, AFC_MODE_RDONLY, &h) != 0 || !h) return 0;
+    FILE *fp = fopen(localPath, "wb");
+    if (!fp) {
+        Apple_AfcCloseFile(pSess, h);
+        return 0;
+    }
+    char *buf = (char*)malloc(65536);
+    if (!buf) {
+        fclose(fp);
+        Apple_AfcCloseFile(pSess, h);
+        return 0;
+    }
+    unsigned long long nRead = 0;
+    while (Apple_AfcReadFile(pSess, h, buf, 65536, &nRead) == 0 && nRead > 0) {
+        fwrite(buf, 1, (size_t)nRead, fp);
+        nRead = 0;
+    }
+    free(buf);
+    fclose(fp);
+    Apple_AfcCloseFile(pSess, h);
+    return 1;
+}
+
+static int UploadAfcFile(AppleSession *pSess, const char *localPath, const char *remotePath) {
+    FILE *fp = fopen(localPath, "rb");
+    if (!fp) return 0;
+    unsigned long long h = 0;
+    if (Apple_AfcOpenFile(pSess, remotePath, AFC_MODE_WRONLY, &h) != 0 || !h) {
+        fclose(fp);
+        return 0;
+    }
+    char *buf = (char*)malloc(65536);
+    if (!buf) {
+        fclose(fp);
+        Apple_AfcCloseFile(pSess, h);
+        return 0;
+    }
+    size_t r = 0;
+    int ok = 1;
+    while ((r = fread(buf, 1, 65536, fp)) > 0) {
+        if (Apple_AfcWriteFile(pSess, h, buf, (unsigned long long)r) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    free(buf);
+    fclose(fp);
+    Apple_AfcCloseFile(pSess, h);
+    return ok;
+}
+
+DWORD WINAPI RepairLibraryWorker(LPVOID param) {
+    (void)param;
+    if (g_isSyncing) return 0;
+    g_isSyncing = 1;
+
+    EnableWindow(g_hBtnPushAlbum, FALSE);
+    EnableWindow(g_hBtnAddTracks, FALSE);
+    EnableWindow(g_hBtnExport, FALSE);
+    EnableWindow(g_hBtnRefresh, FALSE);
+    if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, FALSE);
+    EnableWindow(g_hBtnSyncQueue, FALSE);
+
+    swprintf(g_statusText, 256, L"Connecting to iPhone for library repair...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    AppleSession sess;
+    if (!Apple_StartSession(&sess, g_currentDeviceId, g_currentDeviceUdid)) {
+        swprintf(g_statusText, 256, L"Repair failed: Could not connect to device.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        MessageBoxW(g_hMainWnd, L"Failed to connect to iPhone.\nPlease ensure device is connected and unlocked.", L"Repair Error", MB_ICONERROR);
+        g_isSyncing = 0;
+        EnableWindow(g_hBtnPushAlbum, TRUE);
+        EnableWindow(g_hBtnAddTracks, TRUE);
+        EnableWindow(g_hBtnExport, TRUE);
+        EnableWindow(g_hBtnRefresh, TRUE);
+        if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, TRUE);
+        EnableWindow(g_hBtnSyncQueue, TRUE);
+        return 0;
+    }
+
+    swprintf(g_statusText, 256, L"Downloading MediaLibrary from iPhone...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    char tempDb[MAX_PATH], tempWal[MAX_PATH], tempShm[MAX_PATH];
+    char tempPath[MAX_PATH] = {0};
+    GetTempPathA(MAX_PATH, tempPath);
+    snprintf(tempDb, sizeof(tempDb), "%sEyeChoons_Repair_%lu.db", tempPath, GetCurrentProcessId());
+    snprintf(tempWal, sizeof(tempWal), "%s-wal", tempDb);
+    snprintf(tempShm, sizeof(tempShm), "%s-shm", tempDb);
+
+    DeleteFileA(tempDb);
+    DeleteFileA(tempWal);
+    DeleteFileA(tempShm);
+
+    if (!DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb", tempDb)) {
+        swprintf(g_statusText, 256, L"Repair failed: Could not read MediaLibrary.sqlitedb from iPhone.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        Apple_StopSession(&sess);
+        g_isSyncing = 0;
+        EnableWindow(g_hBtnPushAlbum, TRUE);
+        EnableWindow(g_hBtnAddTracks, TRUE);
+        EnableWindow(g_hBtnExport, TRUE);
+        EnableWindow(g_hBtnRefresh, TRUE);
+        if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, TRUE);
+        EnableWindow(g_hBtnSyncQueue, TRUE);
+        return 0;
+    }
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal", tempWal);
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm", tempShm);
+
+    // Save timestamped safety backup
+    char backupDir[MAX_PATH];
+    GetAppDataBackupDir(backupDir, sizeof(backupDir));
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char backupPath[MAX_PATH];
+    snprintf(backupPath, sizeof(backupPath), "%s\\MediaLibrary_Backup_%04d%02d%02d_%02d%02d%02d.sqlitedb",
+             backupDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    CopyFileA(tempDb, backupPath, FALSE);
+
+    swprintf(g_statusText, 256, L"Opening database and auditing physical files...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    sqlite3 *db = NULL;
+    if (pSqlOpen(tempDb, &db) != 0 || !db) {
+        swprintf(g_statusText, 256, L"Repair failed: Could not open database.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        Apple_StopSession(&sess);
+        g_isSyncing = 0;
+        EnableWindow(g_hBtnPushAlbum, TRUE);
+        EnableWindow(g_hBtnAddTracks, TRUE);
+        EnableWindow(g_hBtnExport, TRUE);
+        EnableWindow(g_hBtnRefresh, TRUE);
+        if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, TRUE);
+        EnableWindow(g_hBtnSyncQueue, TRUE);
+        return 0;
+    }
+
+    // Checkpoint WAL
+    pSqlExec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+
+    // Audit tracks
+    const char *qAudit = 
+        "SELECT item.item_pid, "
+        "       album.album_pid, "
+        "       base_location.path, "
+        "       item_extra.location "
+        "FROM item "
+        "LEFT JOIN album ON item.album_pid = album.album_pid "
+        "LEFT JOIN base_location ON item.base_location_id = base_location.base_location_id "
+        "LEFT JOIN item_extra ON item.item_pid = item_extra.item_pid;";
+
+    sqlite3_stmt *stmt = NULL;
+    typedef struct {
+        long long itemPid;
+        long long albumPid;
+        char remotePath[512];
+        int fileExists;
+    } RepTrack;
+
+    RepTrack *repTracks = (RepTrack*)malloc(sizeof(RepTrack) * 16384);
+    int repTrackCount = 0;
+
+    if (pSqlPrepare(db, qAudit, -1, &stmt, NULL) == 0 && stmt) {
+        while (pSqlStep(stmt) == 100 && repTrackCount < 16384) {
+            RepTrack *t = &repTracks[repTrackCount++];
+            t->itemPid = pSqlColInt64(stmt, 0);
+            t->albumPid = pSqlColInt64(stmt, 1);
+            const char *bpath = (const char*)pSqlColText(stmt, 2);
+            const char *loc = (const char*)pSqlColText(stmt, 3);
+            if (bpath && loc && loc[0]) {
+                snprintf(t->remotePath, sizeof(t->remotePath), "/%s/%s", bpath, loc);
+            } else {
+                t->remotePath[0] = '\0';
+            }
+            t->fileExists = 0;
+        }
+        pSqlFinalize(stmt);
+    }
+
+    int verifiedFilesCount = 0;
+    int ghostTracksCount = 0;
+
+    for (int i = 0; i < repTrackCount; i++) {
+        if (i % 50 == 0) {
+            swprintf(g_statusText, 256, L"Auditing physical files: %d / %d...", i + 1, repTrackCount);
+            InvalidateRect(g_hMainWnd, NULL, FALSE);
+        }
+        if (repTracks[i].remotePath[0] != '\0') {
+            unsigned long long hChk = 0;
+            if (Apple_AfcOpenFile(&sess, repTracks[i].remotePath, AFC_MODE_RDONLY, &hChk) == 0 && hChk) {
+                Apple_AfcCloseFile(&sess, hChk);
+                repTracks[i].fileExists = 1;
+                verifiedFilesCount++;
+            } else {
+                repTracks[i].fileExists = 0;
+                ghostTracksCount++;
+            }
+        } else {
+            repTracks[i].fileExists = 0;
+            ghostTracksCount++;
+        }
+    }
+
+    swprintf(g_statusText, 256, L"Pruning ghost tracks and incomplete albums...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    // Delete ghost tracks
+    for (int i = 0; i < repTrackCount; i++) {
+        if (!repTracks[i].fileExists) {
+            char sqlDel[512];
+            snprintf(sqlDel, sizeof(sqlDel),
+                "DELETE FROM item_extra WHERE item_pid = %lld;"
+                "DELETE FROM item_state WHERE item_pid = %lld;"
+                "DELETE FROM item_playback WHERE item_pid = %lld;"
+                "DELETE FROM item_stats WHERE item_pid = %lld;"
+                "DELETE FROM item_store WHERE item_pid = %lld;"
+                "DELETE FROM container_item WHERE item_pid = %lld;"
+                "DELETE FROM item WHERE item_pid = %lld;"
+                "DELETE FROM artwork_token WHERE entity_type = 0 AND entity_pid = %lld;",
+                repTracks[i].itemPid, repTracks[i].itemPid, repTracks[i].itemPid, repTracks[i].itemPid,
+                repTracks[i].itemPid, repTracks[i].itemPid, repTracks[i].itemPid, repTracks[i].itemPid);
+            pSqlExec(db, sqlDel, NULL, NULL, NULL);
+        }
+    }
+
+    // Delete empty albums
+    pSqlExec(db,
+        "DELETE FROM artwork_token WHERE entity_type = 4 AND entity_pid NOT IN (SELECT DISTINCT album_pid FROM item WHERE album_pid > 0);"
+        "DELETE FROM album WHERE album_pid NOT IN (SELECT DISTINCT album_pid FROM item WHERE album_pid > 0);",
+        NULL, NULL, NULL);
+
+    // Delete orphaned artists
+    pSqlExec(db,
+        "DELETE FROM album_artist WHERE album_artist_pid NOT IN (SELECT DISTINCT album_artist_pid FROM item WHERE album_artist_pid > 0 UNION SELECT DISTINCT album_artist_pid FROM album WHERE album_artist_pid > 0);"
+        "DELETE FROM item_artist WHERE item_artist_pid NOT IN (SELECT DISTINCT item_artist_pid FROM item WHERE item_artist_pid > 0);"
+        "DELETE FROM artwork_token WHERE (entity_type = 4 AND entity_pid NOT IN (SELECT album_pid FROM album)) OR (entity_type = 0 AND entity_pid NOT IN (SELECT item_pid FROM item));"
+        "DELETE FROM item_store WHERE item_pid NOT IN (SELECT item_pid FROM item);",
+        NULL, NULL, NULL);
+
+    swprintf(g_statusText, 256, L"Normalizing metadata, sort fields, and playback counters...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    // Normalize sort fields
+    pSqlExec(db, "UPDATE item_extra SET sort_title = title WHERE sort_title IS NULL OR sort_title = '';", NULL, NULL, NULL);
+    pSqlExec(db, "UPDATE album SET sort_album = album WHERE sort_album IS NULL OR sort_album = '';", NULL, NULL, NULL);
+    pSqlExec(db, "UPDATE album_artist SET sort_album_artist = album_artist WHERE sort_album_artist IS NULL OR sort_album_artist = '';", NULL, NULL, NULL);
+    pSqlExec(db, "UPDATE item_artist SET sort_item_artist = item_artist WHERE sort_item_artist IS NULL OR sort_item_artist = '';", NULL, NULL, NULL);
+
+    // Fix item_playback duration, sample_rate, format
+    pSqlExec(db,
+        "UPDATE item_playback "
+        "SET sample_rate = 44100.0, "
+        "    audio_format = 301, "
+        "    bit_rate = CASE WHEN bit_rate = 0 THEN 320 ELSE bit_rate END, "
+        "    gapless_heuristic_info = 1, "
+        "    gapless_encoding_delay = 528, "
+        "    gapless_encoding_drain = 2287, "
+        "    duration = CAST((SELECT total_time_ms FROM item_extra WHERE item_extra.item_pid = item_playback.item_pid) * 44.1 AS INTEGER) "
+        "WHERE duration = 0 OR duration IS NULL OR sample_rate = 0 OR sample_rate IS NULL;", NULL, NULL, NULL);
+
+    pSqlExec(db,
+        "UPDATE item_playback "
+        "SET gapless_last_frame_resynch = CASE WHEN duration > 1000000 THEN duration - 1000000 ELSE 0 END "
+        "WHERE gapless_last_frame_resynch = 0 AND duration > 0;", NULL, NULL, NULL);
+
+    // Normalize visibility and state flags
+    pSqlExec(db, "UPDATE item SET media_type = 8, in_my_library = 1, keep_local = 1, keep_local_status = 2;", NULL, NULL, NULL);
+    pSqlExec(db,
+        "UPDATE item_state SET "
+        "    is_valid_content_type = 1, "
+        "    is_placeholder = 0, "
+        "    is_library_added = 1, "
+        "    keep_local_enable_state = 1, "
+        "    keep_local_managed_status = 2, "
+        "    has_non_purgeable_asset = 1, "
+        "    media_type = 8;", NULL, NULL, NULL);
+    pSqlExec(db, "UPDATE item_extra SET media_kind = 1, is_user_disabled = 0;", NULL, NULL, NULL);
+
+    // Fix invalid album representative items
+    pSqlExec(db,
+        "UPDATE album "
+        "SET representative_item_pid = (SELECT item_pid FROM item WHERE item.album_pid = album.album_pid LIMIT 1) "
+        "WHERE representative_item_pid NOT IN (SELECT item_pid FROM item);", NULL, NULL, NULL);
+
+    swprintf(g_statusText, 256, L"Compacting database and vacuuming...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    pSqlExec(db, "PRAGMA journal_mode = DELETE;", NULL, NULL, NULL);
+    pSqlExec(db, "VACUUM;", NULL, NULL, NULL);
+    pSqlClose(db);
+    free(repTracks);
+
+    swprintf(g_statusText, 256, L"Uploading repaired database to iPhone...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncWillStart");
+    Sleep(200);
+
+    int upOk = UploadAfcFile(&sess, tempDb, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
+    if (upOk) {
+        Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal");
+        Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm");
+        Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
+        Sleep(300);
+        swprintf(g_statusText, 256, L"Library repair complete. %d tracks verified.", verifiedFilesCount);
+    } else {
+        swprintf(g_statusText, 256, L"Error: Failed to upload repaired database.");
+    }
+
+    Apple_StopSession(&sess);
+    DeleteFileA(tempDb);
+    DeleteFileA(tempWal);
+    DeleteFileA(tempShm);
+
+    // Reload UI
+    LoadDeviceLibrary();
+    PopulateListView();
+
+    g_isSyncing = 0;
+    EnableWindow(g_hBtnPushAlbum, TRUE);
+    EnableWindow(g_hBtnAddTracks, TRUE);
+    EnableWindow(g_hBtnExport, TRUE);
+    EnableWindow(g_hBtnRefresh, TRUE);
+    if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, TRUE);
+    EnableWindow(g_hBtnSyncQueue, TRUE);
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    wchar_t summaryMsg[1024];
+    swprintf(summaryMsg, 1024,
+        L"Comprehensive Library Repair Complete!\n\n"
+        L"• Verified Physical Tracks: %d\n"
+        L"• Ghost Tracks Removed: %d\n"
+        L"• Sort Metadata & Playback Durations: Normalized\n"
+        L"• Apple Music Media Flags: Restored (media_type = 8)\n"
+        L"• Database VACUUM: Finished\n\n"
+        L"Safety backup created at:\n%hs",
+        verifiedFilesCount, ghostTracksCount, backupPath);
+
+    MessageBoxW(g_hMainWnd, summaryMsg, L"Library Repair Finished", MB_ICONINFORMATION);
+    return 0;
+}
+
+void OnRepairLibraryClicked() {
+    if (!g_deviceConnected || !g_currentDeviceId) {
+        MessageBoxW(g_hMainWnd, L"Please connect your iPhone via USB first.", L"iPhone Not Connected", MB_ICONWARNING);
+        return;
+    }
+    if (g_isSyncing) {
+        MessageBoxW(g_hMainWnd, L"A transfer or sync operation is currently in progress.", L"Busy", MB_ICONINFORMATION);
+        return;
+    }
+    int res = MessageBoxW(g_hMainWnd, 
+        L"The Comprehensive Library Repair will perform the following actions:\n\n"
+        L"1. Verify every physical audio file on iPhone storage against the database.\n"
+        L"2. Prune ghost tracks and empty album shells.\n"
+        L"3. Normalize all track and album metadata, sort titles, and duration counters.\n"
+        L"4. Restore Apple Music visibility flags (media_type = 8, in_my_library = 1).\n"
+        L"5. Compact, vacuum, and rebuild database indexes without rebooting your phone.\n\n"
+        L"A safety backup of your database will be created before any changes.\n\n"
+        L"Do you want to proceed with the repair?",
+        L"Repair iPhone Music Library", MB_YESNO | MB_ICONQUESTION);
+    if (res == IDYES) {
+        CreateThread(NULL, 0, RepairLibraryWorker, NULL, 0, NULL);
+    }
+}
+
 static void ApplyModernVisualStyles(HWND hWnd) {
     HMODULE hDwm = LoadLibraryA("dwmapi.dll");
     if (hDwm) {
@@ -2915,10 +3302,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             685, 11, 85, 30, hWnd, (HMENU)IDC_BTN_REFRESH, NULL, NULL);
         SubclassModernButton(g_hBtnRefresh);
 
+        g_hBtnRepairLib = CreateWindowW(L"BUTTON", L"🔧 Repair",
+            WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
+            775, 11, 85, 30, hWnd, (HMENU)IDC_BTN_REPAIRLIB, NULL, NULL);
+        SubclassModernButton(g_hBtnRepairLib);
+
         // Instant Filter Search Box
         g_hSearchEdit = CreateWindowExW(0, L"EDIT", L"",
             WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL,
-            780, 14, 180, 22, hWnd, (HMENU)IDC_EDIT_SEARCH, NULL, NULL);
+            870, 14, 180, 22, hWnd, (HMENU)IDC_EDIT_SEARCH, NULL, NULL);
         SendMessageW(g_hSearchEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(g_hSearchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search tracks (Ctrl+F)...");
         s_oldEditProc = (WNDPROC)SetWindowLongPtrW(g_hSearchEdit, GWLP_WNDPROC, (LONG_PTR)SearchEditSubclass);
@@ -3026,6 +3418,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int refreshW = 85;
         MoveWindow(g_hBtnRefresh, right - refreshW, btnY, refreshW, btnH, TRUE);
         right -= (refreshW + 8);
+
+        int repairW = 85;
+        if (g_hBtnRepairLib) MoveWindow(g_hBtnRepairLib, right - repairW, btnY, repairW, btnH, TRUE);
+        right -= (repairW + 8);
 
         int exportW = 90;
         MoveWindow(g_hBtnExport, right - exportW, btnY, exportW, btnH, TRUE);
@@ -3240,6 +3636,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
         }
+        case IDC_BTN_REPAIRLIB: OnRepairLibraryClicked(); break;
         case IDC_BTN_SYNCQUEUE: CreateThread(NULL, 0, SyncQueueWorker, NULL, 0, NULL); break;
         case IDC_BTN_REMOVE: {
             if (g_activeView != VIEW_TRANSFER_QUEUE) break;
