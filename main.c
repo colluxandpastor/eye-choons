@@ -13,6 +13,10 @@
 #include <setupapi.h>
 #include <initguid.h>
 #include <usbiodef.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +31,9 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfuuid.lib")
 
 #define MAX_QUEUE_TRACKS 4096
 #define MAX_DEVICE_TRACKS 32768
@@ -48,6 +55,7 @@
 #define IDC_TREE_SIDEBAR   2011
 #define IDC_ART_PREVIEW    2012
 #define IDC_BTN_REPAIRLIB  2020
+#define IDC_BTN_OPTIONS    2021
 
 // Context Menu IDs
 #define IDM_REVEAL_EXPLORER 4001
@@ -57,6 +65,8 @@
 #define IDM_COPY_INFO       4005
 #define IDM_SELECT_ALL      4006
 #define IDM_REFRESH_LIB     4007
+#define IDM_DELETE_DEVICE   4008
+#define IDM_REENCODE_DEVICE 4009
 
 // Modern Clean Glossy Palette
 #define COLOR_TOOLBAR_TOP   RGB(253, 254, 255)
@@ -102,6 +112,8 @@ typedef struct {
     int discNum;
     int yearVal;
     int isCompilation;
+    char fileExt[16];
+    int isMp4;
     SyncStatus status;
     int isDuplicate;
 } QueueTrack;
@@ -113,6 +125,7 @@ typedef struct {
     char album[256];
     char normTitle[256];
     char normArtist[256];
+    char normAlbum[256];
     char location[64];      // e.g. "IPAE.mp3"
     char remoteDir[64];     // e.g. "iTunes_Control/Music/F36"
     char artworkToken[32];  // e.g. "477"
@@ -136,6 +149,11 @@ typedef const unsigned char *(*sqlite3_column_text_t)(sqlite3_stmt *, int);
 typedef int (*sqlite3_finalize_t)(sqlite3_stmt *);
 typedef int (*sqlite3_exec_t)(sqlite3 *, const char *, int (*callback)(void*,int,char**,char**), void *, char **);
 typedef const char *(*sqlite3_errmsg_t)(sqlite3 *);
+typedef int (*sqlite3_bind_text_t)(sqlite3_stmt *, int, const char *, int, void (*)(void *));
+typedef int (*sqlite3_bind_int64_t)(sqlite3_stmt *, int, long long);
+typedef int (*sqlite3_bind_blob_t)(sqlite3_stmt *, int, const void *, int, void (*)(void *));
+typedef int (*sqlite3_reset_t)(sqlite3_stmt *);
+#define SQLITE_TRANSIENT_CB ((void (*)(void *))-1)
 
 
 static sqlite3_open_t pSqlOpen = NULL;
@@ -147,6 +165,10 @@ static sqlite3_column_text_t pSqlColText = NULL;
 static sqlite3_finalize_t pSqlFinalize = NULL;
 static sqlite3_exec_t pSqlExec = NULL;
 static sqlite3_errmsg_t pSqlErrMsg = NULL;
+static sqlite3_bind_text_t pSqlBindText = NULL;
+static sqlite3_bind_int64_t pSqlBindInt64 = NULL;
+static sqlite3_bind_blob_t pSqlBindBlob = NULL;
+static sqlite3_reset_t pSqlReset = NULL;
 
 // Global App State
 static QueueTrack g_queue[MAX_QUEUE_TRACKS];
@@ -165,9 +187,36 @@ static HWND g_hBtnAddTracks = NULL;
 static HWND g_hBtnExport = NULL;
 static HWND g_hBtnRefresh = NULL;
 static HWND g_hBtnRepairLib = NULL;
+static HWND g_hBtnOptions = NULL;
 static HWND g_hBtnSyncQueue = NULL;
 static HWND g_hBtnRemove = NULL;
 static HWND g_hBtnClear = NULL;
+
+typedef enum {
+    SORT_REGIME_APPLE = 0,          // Strip leading "The "/"An "/"A ", A-Z then '#'
+    SORT_REGIME_LITERAL = 1,        // Strict literal A-Z (keep "The "/"An "/"A ")
+    SORT_REGIME_NUMBERS_FIRST = 2,  // Strip articles, '#' (0-9/symbols) before A-Z
+    SORT_REGIME_STRIP_TRACK_NUMS = 3 // Also strip leading track numbers ("01 ", "1-02 ") on titles
+} SortRegime;
+
+typedef enum {
+    TRANSCODE_OFF = 0,       // Keep original files
+    TRANSCODE_AUTO_256 = 1,  // AAC 256 kbps (Lossless & >256k -> M4A)
+    TRANSCODE_AUTO_192 = 2,  // AAC 192 kbps (Lossless & >220k -> M4A)
+    TRANSCODE_AUTO_160 = 3,  // AAC 160 kbps (Lossless & >192k -> M4A)
+    TRANSCODE_AUTO_128 = 4   // AAC 128 kbps (Lossless & >160k -> M4A)
+} TranscodeMode;
+
+#define MAX_SORT_OVERRIDES 1024
+typedef struct {
+    char matchName[256];
+    char sortAs[256];
+} SortOverrideRule;
+
+static SortRegime g_sortRegime = SORT_REGIME_APPLE;
+static TranscodeMode g_transcodeMode = TRANSCODE_OFF;
+static SortOverrideRule g_sortOverrides[MAX_SORT_OVERRIDES];
+static int g_sortOverrideCount = 0;
 
 static HTREEITEM g_hItemLibrary = NULL;
 static HTREEITEM g_hItemQueue = NULL;
@@ -214,7 +263,7 @@ static LPARAM LvGetParam(HWND hList, int item) {
 void SwitchView(ActiveView view);
 void PopulateListView();
 void CheckDuplicates();
-int IsDuplicateOnDevice(const wchar_t *title, const wchar_t *artist);
+int IsDuplicateOnDevice(const wchar_t *title, const wchar_t *artist, const wchar_t *album);
 int ReadAudioMetadata(const wchar_t *filePath, QueueTrack *track);
 void AddFileToQueue(const wchar_t *filePath);
 void AddFolderToQueue(const wchar_t *folderPath);
@@ -223,13 +272,32 @@ int LoadLocalCachedLibrary();
 DWORD WINAPI SyncQueueWorker(LPVOID param);
 DWORD WINAPI PushAlbumWorker(LPVOID param);
 DWORD WINAPI RepairLibraryWorker(LPVOID param);
+DWORD WINAPI ApplySortRegimeWorker(LPVOID param);
+DWORD WINAPI ReencodeLibraryWorker(LPVOID param);
 DWORD WINAPI DeviceMonitorThread(LPVOID param);
 void ExportSelectedTracks();
 void OnPushAlbumClicked();
 void OnRepairLibraryClicked();
+void OnReencodeLibraryClicked(int selectedOnly);
+void ShowOptionsDialog(void);
 void UpdateSelectedArtworkPreview();
 static void PreCacheDeviceArtwork(AppleSession *pSess);
 static void calc_sha1(const unsigned char *data, size_t len, char hexOut[41]);
+static int DownloadAfcFile(AppleSession *pSess, const char *remotePath, const char *localPath);
+static int UploadAfcFile(AppleSession *pSess, const char *localPath, const char *remotePath);
+static int RebuildSortMapAndOrders(sqlite3 *db);
+
+static void SetSyncUiLocked(int locked) {
+    BOOL en = locked ? FALSE : TRUE;
+    g_isSyncing = locked ? 1 : 0;
+    if (g_hBtnPushAlbum) EnableWindow(g_hBtnPushAlbum, en);
+    if (g_hBtnAddTracks) EnableWindow(g_hBtnAddTracks, en);
+    if (g_hBtnExport) EnableWindow(g_hBtnExport, en);
+    if (g_hBtnRefresh) EnableWindow(g_hBtnRefresh, en);
+    if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, en);
+    if (g_hBtnOptions) EnableWindow(g_hBtnOptions, en);
+    if (g_hBtnSyncQueue) EnableWindow(g_hBtnSyncQueue, en);
+}
 
 // Normalize string for fuzzy comparison
 static void NormalizeStr(const char *in, char *out, int maxLen) {
@@ -266,22 +334,31 @@ int IsSupportedAudioFile(const wchar_t *filePath) {
     return 0;
 }
 
-int IsDuplicateOnDevice(const wchar_t *title, const wchar_t *artist) {
+int IsDuplicateOnDevice(const wchar_t *title, const wchar_t *artist, const wchar_t *album) {
     if (!g_deviceTracks || g_deviceTrackCount == 0) return 0;
     char normTitle[256] = {0};
     char normArtist[256] = {0};
+    char normAlbum[256] = {0};
     NormalizeWideStr(title, normTitle, sizeof(normTitle));
     NormalizeWideStr(artist, normArtist, sizeof(normArtist));
+    if (album) NormalizeWideStr(album, normAlbum, sizeof(normAlbum));
     if (normTitle[0] == '\0') return 0;
 
     for (int i = 0; i < g_deviceTrackCount; ++i) {
         if (strcmp(normTitle, g_deviceTracks[i].normTitle) == 0) {
+            int artistMatch = 1;
             if (normArtist[0] != '\0' && strcmp(normArtist, "unknownartist") != 0 &&
                 g_deviceTracks[i].normArtist[0] != '\0' && strcmp(g_deviceTracks[i].normArtist, "unknownartist") != 0) {
-                if (strcmp(normArtist, g_deviceTracks[i].normArtist) == 0) return 1;
-            } else {
-                return 1;
+                artistMatch = (strcmp(normArtist, g_deviceTracks[i].normArtist) == 0);
             }
+            if (!artistMatch) continue;
+
+            // Allow live/remix/deluxe variants if both albums are known and differ
+            if (normAlbum[0] != '\0' && strcmp(normAlbum, "unknownalbum") != 0 &&
+                g_deviceTracks[i].normAlbum[0] != '\0' && strcmp(g_deviceTracks[i].normAlbum, "unknownalbum") != 0) {
+                if (strcmp(normAlbum, g_deviceTracks[i].normAlbum) != 0) continue;
+            }
+            return 1;
         }
     }
     return 0;
@@ -290,7 +367,7 @@ int IsDuplicateOnDevice(const wchar_t *title, const wchar_t *artist) {
 void CheckDuplicates() {
     int writeIdx = 0;
     for (int i = 0; i < g_queueCount; ++i) {
-        if (IsDuplicateOnDevice(g_queue[i].title, g_queue[i].artist)) {
+        if (IsDuplicateOnDevice(g_queue[i].title, g_queue[i].artist, g_queue[i].album)) {
             // Already on the phone - do not keep in queue!
             continue;
         }
@@ -311,6 +388,10 @@ static unsigned int read_be32(const unsigned char *b) {
     return ((unsigned int)b[0] << 24) | ((unsigned int)b[1] << 16) | ((unsigned int)b[2] << 8) | (unsigned int)b[3];
 }
 
+static unsigned long long read_be64(const unsigned char *b) {
+    return ((unsigned long long)read_be32(b) << 32) | (unsigned long long)read_be32(b + 4);
+}
+
 static void parse_text_frame(const unsigned char *data, int dataSize, wchar_t *out, int maxLen) {
     if (dataSize <= 1 || maxLen <= 1) { out[0] = L'\0'; return; }
     unsigned char enc = data[0];
@@ -318,31 +399,300 @@ static void parse_text_frame(const unsigned char *data, int dataSize, wchar_t *o
     int payloadSize = dataSize - 1;
 
     if (enc == 0) {
-        int len = MultiByteToWideChar(CP_ACP, 0, (const char*)payload, payloadSize, out, maxLen - 1);
+        // ID3v2 enc 0 = ISO-8859-1 (codepage 28591); fallback to CP_ACP if unsupported
+        int len = MultiByteToWideChar(28591, 0, (const char*)payload, payloadSize, out, maxLen - 1);
+        if (len <= 0) len = MultiByteToWideChar(CP_ACP, 0, (const char*)payload, payloadSize, out, maxLen - 1);
         out[len > 0 ? len : 0] = L'\0';
     } else if (enc == 1 && payloadSize >= 2) {
         unsigned short bom = (payload[0] | (payload[1] << 8));
         if (bom == 0xFEFF) {
             int wchars = (payloadSize - 2) / 2;
             if (wchars >= maxLen) wchars = maxLen - 1;
-            memcpy(out, payload + 2, wchars * 2);
+            memcpy(out, payload + 2, (size_t)(wchars * 2));
             out[wchars] = L'\0';
         } else if (bom == 0xFFFE) {
             int wchars = (payloadSize - 2) / 2;
             if (wchars >= maxLen) wchars = maxLen - 1;
-            for (int i = 0; i < wchars; ++i) out[i] = (payload[2 + i*2] << 8) | payload[3 + i*2];
+            for (int i = 0; i < wchars; ++i) out[i] = (wchar_t)((payload[2 + i*2] << 8) | payload[3 + i*2]);
             out[wchars] = L'\0';
         } else {
             int len = MultiByteToWideChar(CP_UTF8, 0, (const char*)payload, payloadSize, out, maxLen - 1);
             out[len > 0 ? len : 0] = L'\0';
         }
+    } else if (enc == 2 && payloadSize >= 2) {
+        // UTF-16BE without BOM
+        int wchars = payloadSize / 2;
+        if (wchars >= maxLen) wchars = maxLen - 1;
+        for (int i = 0; i < wchars; ++i) out[i] = (wchar_t)((payload[i*2] << 8) | payload[i*2 + 1]);
+        out[wchars] = L'\0';
     } else if (enc == 3) {
         int len = MultiByteToWideChar(CP_UTF8, 0, (const char*)payload, payloadSize, out, maxLen - 1);
         out[len > 0 ? len : 0] = L'\0';
     } else {
-        int len = MultiByteToWideChar(CP_ACP, 0, (const char*)payload, payloadSize, out, maxLen - 1);
+        int len = MultiByteToWideChar(28591, 0, (const char*)payload, payloadSize, out, maxLen - 1);
+        if (len <= 0) len = MultiByteToWideChar(CP_ACP, 0, (const char*)payload, payloadSize, out, maxLen - 1);
         out[len > 0 ? len : 0] = L'\0';
     }
+}
+
+// Compute real MP3 duration (Xing/Info/VBRI VBR header or CBR bitrate fallback)
+static long ComputeMp3DurationMs(HANDLE hFile, DWORD audioStartOffset, long fileSize) {
+    if (hFile == INVALID_HANDLE_VALUE || fileSize <= (long)audioStartOffset + 32) return 0;
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)audioStartOffset;
+    if (!SetFilePointerEx(hFile, li, NULL, FILE_BEGIN)) return 0;
+
+    unsigned char buf[16384];
+    DWORD got = 0;
+    if (!ReadFile(hFile, buf, sizeof(buf), &got, NULL) || got < 128) return 0;
+
+    static const int srTable[4][3] = {
+        {11025, 12000, 8000},   // MPEG 2.5
+        {0, 0, 0},              // reserved
+        {22050, 24000, 16000},  // MPEG 2
+        {44100, 48000, 32000}   // MPEG 1
+    };
+    static const int brV1L3[16] = {0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0};
+    static const int brV2L3[16] = {0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0};
+
+    for (DWORD i = 0; i + 4 < got; i++) {
+        if (buf[i] == 0xFF && (buf[i + 1] & 0xE0) == 0xE0) {
+            int ver = (buf[i + 1] >> 3) & 3;
+            int layer = (buf[i + 1] >> 1) & 3;
+            int brIdx = (buf[i + 2] >> 4) & 15;
+            int srIdx = (buf[i + 2] >> 2) & 3;
+            int chan = (buf[i + 3] >> 6) & 3;
+            if (ver == 1 || layer == 0 || brIdx == 0 || brIdx == 15 || srIdx == 3) continue;
+
+            int sr = srTable[ver][srIdx];
+            if (sr <= 0) continue;
+
+            int samplesPerFrame = (layer == 3) ? 384 : ((ver == 3 || layer == 2) ? 1152 : 576);
+            int brKbps = (ver == 3) ? brV1L3[brIdx] : brV2L3[brIdx];
+            if (layer != 3 && layer != 1) brKbps = 128; // Layer II fallback
+            if (brKbps <= 0) continue;
+
+            // Check Xing / Info VBR header
+            int sideInfo = (ver == 3) ? ((chan == 3) ? 17 : 32) : ((chan == 3) ? 9 : 17);
+            DWORD xOff = i + 4 + (DWORD)sideInfo;
+            if (xOff + 12 <= got && (memcmp(buf + xOff, "Xing", 4) == 0 || memcmp(buf + xOff, "Info", 4) == 0)) {
+                unsigned int flags = read_be32(buf + xOff + 4);
+                if (flags & 1) {
+                    unsigned int frames = read_be32(buf + xOff + 8);
+                    if (frames > 0) {
+                        return (long)(((long long)frames * samplesPerFrame * 1000LL) / sr);
+                    }
+                }
+            }
+            // Check VBRI VBR header
+            DWORD vOff = i + 4 + 32;
+            if (vOff + 18 <= got && memcmp(buf + vOff, "VBRI", 4) == 0) {
+                unsigned int frames = read_be32(buf + vOff + 14);
+                if (frames > 0) {
+                    return (long)(((long long)frames * samplesPerFrame * 1000LL) / sr);
+                }
+            }
+
+            // CBR estimate from remaining audio payload bytes
+            long long audioBytes = (long long)fileSize - (long long)(audioStartOffset + i);
+            if (audioBytes > 0) {
+                return (long)((audioBytes * 8LL) / brKbps);
+            }
+        }
+    }
+    return 0;
+}
+
+static void CopyMp4Utf8(const unsigned char *buf, DWORD len, wchar_t *out, int maxLen) {
+    if (!buf || len == 0 || maxLen <= 1) return;
+    int w = MultiByteToWideChar(CP_UTF8, 0, (const char*)buf, (int)len, out, maxLen - 1);
+    if (w <= 0) w = MultiByteToWideChar(28591, 0, (const char*)buf, (int)len, out, maxLen - 1);
+    out[w > 0 ? w : 0] = L'\0';
+}
+
+// Walk MP4/M4A atom hierarchy (moov -> mvhd / udta -> meta -> ilst) for tags, duration, and cover art
+static void ScanMp4Atoms(const unsigned char *buf, DWORD start, DWORD end, QueueTrack *track, unsigned char **outArt, DWORD *outArtLen) {
+    DWORD pos = start;
+    while (pos + 8 <= end) {
+        unsigned int sz32 = read_be32(buf + pos);
+        unsigned long long atomSz = sz32;
+        DWORD hdrLen = 8;
+        if (sz32 == 1 && pos + 16 <= end) {
+            atomSz = read_be64(buf + pos + 8);
+            hdrLen = 16;
+        } else if (sz32 == 0) {
+            atomSz = end - pos;
+        }
+        if (atomSz < hdrLen || pos + atomSz > end) break;
+
+        const unsigned char *tag = buf + pos + 4;
+        DWORD childStart = pos + hdrLen;
+        DWORD childEnd = pos + (DWORD)atomSz;
+
+        if (memcmp(tag, "moov", 4) == 0 || memcmp(tag, "udta", 4) == 0 || memcmp(tag, "ilst", 4) == 0) {
+            ScanMp4Atoms(buf, childStart, childEnd, track, outArt, outArtLen);
+        } else if (memcmp(tag, "meta", 4) == 0) {
+            if (childStart + 4 <= childEnd) {
+                ScanMp4Atoms(buf, childStart + 4, childEnd, track, outArt, outArtLen);
+            }
+        } else if (memcmp(tag, "mvhd", 4) == 0 && track && childStart + 24 <= childEnd) {
+            unsigned char ver = buf[childStart];
+            if (ver == 0 && childStart + 20 <= childEnd) {
+                unsigned int ts = read_be32(buf + childStart + 12);
+                unsigned int dur = read_be32(buf + childStart + 16);
+                if (ts > 0 && dur > 0) track->durationMs = (long)(((unsigned long long)dur * 1000ULL) / ts);
+            } else if (ver == 1 && childStart + 32 <= childEnd) {
+                unsigned int ts = read_be32(buf + childStart + 20);
+                unsigned long long dur = read_be64(buf + childStart + 24);
+                if (ts > 0 && dur > 0) track->durationMs = (long)((dur * 1000ULL) / ts);
+            }
+        } else if (childStart + 16 <= childEnd && memcmp(buf + childStart + 4, "data", 4) == 0) {
+            unsigned int dataSz = read_be32(buf + childStart);
+            if (dataSz >= 16 && childStart + dataSz <= childEnd) {
+                const unsigned char *val = buf + childStart + 16;
+                DWORD valLen = dataSz - 16;
+                if (track) {
+                    if (tag[0] == 0xA9 && memcmp(tag + 1, "nam", 3) == 0) CopyMp4Utf8(val, valLen, track->title, 256);
+                    else if (tag[0] == 0xA9 && memcmp(tag + 1, "ART", 3) == 0) CopyMp4Utf8(val, valLen, track->artist, 256);
+                    else if (memcmp(tag, "aART", 4) == 0) CopyMp4Utf8(val, valLen, track->albumArtist, 256);
+                    else if (tag[0] == 0xA9 && memcmp(tag + 1, "alb", 3) == 0) CopyMp4Utf8(val, valLen, track->album, 256);
+                    else if (tag[0] == 0xA9 && memcmp(tag + 1, "day", 3) == 0) {
+                        CopyMp4Utf8(val, valLen, track->year, 32);
+                        int yr = 0;
+                        if (swscanf(track->year, L"%d", &yr) == 1 && yr > 0) track->yearVal = yr;
+                    } else if (memcmp(tag, "trkn", 4) == 0 && valLen >= 6) {
+                        int tn = (val[2] << 8) | val[3];
+                        int tc = (val[4] << 8) | val[5];
+                        if (tn > 0) track->trackNum = tn;
+                        if (tc > 0) track->trackCountVal = tc;
+                        swprintf(track->track, 32, L"%d", track->trackNum);
+                    } else if (memcmp(tag, "disk", 4) == 0 && valLen >= 4) {
+                        int dn = (val[2] << 8) | val[3];
+                        if (dn > 0) track->discNum = dn;
+                    } else if (memcmp(tag, "cpil", 4) == 0 && valLen >= 1 && val[0] != 0) {
+                        track->isCompilation = 1;
+                    }
+                }
+                if (outArt && outArtLen && *outArt == NULL && memcmp(tag, "covr", 4) == 0 && valLen > 16) {
+                    *outArt = (unsigned char*)malloc(valLen);
+                    if (*outArt) {
+                        memcpy(*outArt, val, valLen);
+                        *outArtLen = valLen;
+                    }
+                }
+            }
+        }
+        pos = childEnd;
+    }
+}
+
+static void ParseMp4MetadataAndArt(HANDLE hFile, long fileSize, QueueTrack *track, unsigned char **outArt, DWORD *outArtLen) {
+    if (hFile == INVALID_HANDLE_VALUE || fileSize < 16) return;
+    LARGE_INTEGER liZero = {0};
+    SetFilePointerEx(hFile, liZero, NULL, FILE_BEGIN);
+
+    // Scan top-level atoms to locate 'moov' without loading huge 'mdat' audio buffers
+    long long pos = 0;
+    while (pos + 8 <= fileSize) {
+        unsigned char ah[16];
+        LARGE_INTEGER li;
+        li.QuadPart = pos;
+        SetFilePointerEx(hFile, li, NULL, FILE_BEGIN);
+        DWORD got = 0;
+        if (!ReadFile(hFile, ah, 16, &got, NULL) || got < 8) break;
+
+        unsigned int sz32 = read_be32(ah);
+        unsigned long long atomSz = sz32;
+        DWORD hdrLen = 8;
+        if (sz32 == 1 && got >= 16) {
+            atomSz = read_be64(ah + 8);
+            hdrLen = 16;
+        } else if (sz32 == 0) {
+            atomSz = (unsigned long long)(fileSize - pos);
+        }
+        if (atomSz < hdrLen || pos + (long long)atomSz > fileSize) break;
+
+        if (memcmp(ah + 4, "moov", 4) == 0 && atomSz <= 16 * 1024 * 1024) {
+            DWORD moovPayload = (DWORD)(atomSz - hdrLen);
+            unsigned char *moovBuf = (unsigned char*)malloc(moovPayload);
+            if (moovBuf) {
+                li.QuadPart = pos + hdrLen;
+                SetFilePointerEx(hFile, li, NULL, FILE_BEGIN);
+                DWORD rBytes = 0;
+                if (ReadFile(hFile, moovBuf, moovPayload, &rBytes, NULL) && rBytes > 0) {
+                    ScanMp4Atoms(moovBuf, 0, rBytes, track, outArt, outArtLen);
+                }
+                free(moovBuf);
+            }
+            break;
+        }
+        pos += (long long)atomSz;
+    }
+}
+
+// Extract embedded JPEG/PNG artwork from either ID3v2 APIC (MP3) or MP4 covr (M4A/AAC)
+static int ExtractTrackArtwork(const wchar_t *filePath, unsigned char **outArt, DWORD *outArtLen) {
+    if (!filePath || !outArt || !outArtLen) return 0;
+    *outArt = NULL;
+    *outArtLen = 0;
+
+    HANDLE hFile = CreateFileW(filePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER liSize;
+    long fileSize = GetFileSizeEx(hFile, &liSize) ? (long)liSize.QuadPart : 0;
+
+    const wchar_t *ext = wcsrchr(filePath, L'.');
+    if (ext && (_wcsicmp(ext, L".m4a") == 0 || _wcsicmp(ext, L".aac") == 0 || _wcsicmp(ext, L".alac") == 0 || _wcsicmp(ext, L".mp4") == 0)) {
+        ParseMp4MetadataAndArt(hFile, fileSize, NULL, outArt, outArtLen);
+        CloseHandle(hFile);
+        return (*outArt != NULL && *outArtLen > 0);
+    }
+
+    if (fileSize > 1024 && fileSize < 100 * 1024 * 1024) {
+        DWORD toRead = fileSize > 4 * 1024 * 1024 ? 4 * 1024 * 1024 : (DWORD)fileSize;
+        unsigned char *hdrBuf = (unsigned char*)malloc(toRead);
+        DWORD dwReadArt = 0;
+        if (hdrBuf && ReadFile(hFile, hdrBuf, toRead, &dwReadArt, NULL)) {
+            for (DWORD bi = 0; bi + 30 < dwReadArt; bi++) {
+                if (memcmp(hdrBuf + bi, "APIC", 4) == 0) {
+                    DWORD frameSzSyncsafe = ((DWORD)hdrBuf[bi+4] << 21) | ((DWORD)hdrBuf[bi+5] << 14) | ((DWORD)hdrBuf[bi+6] << 7) | (DWORD)hdrBuf[bi+7];
+                    DWORD frameSzBe = ((DWORD)hdrBuf[bi+4] << 24) | ((DWORD)hdrBuf[bi+5] << 16) | ((DWORD)hdrBuf[bi+6] << 8) | (DWORD)hdrBuf[bi+7];
+                    DWORD frameSz = (frameSzSyncsafe > 0 && bi + 10 + frameSzSyncsafe <= dwReadArt) ? frameSzSyncsafe : frameSzBe;
+                    if (bi + 10 + frameSz > dwReadArt) frameSz = dwReadArt - (bi + 10);
+
+                    DWORD soi = 0, eoi = 0;
+                    int isPng = 0;
+                    for (DWORD si = bi + 10; si + 8 < bi + 10 + frameSz; si++) {
+                        if (hdrBuf[si] == 0xFF && hdrBuf[si+1] == 0xD8) { soi = si; break; }
+                        if (hdrBuf[si] == 0x89 && hdrBuf[si+1] == 0x50 && hdrBuf[si+2] == 0x4E && hdrBuf[si+3] == 0x47) { soi = si; isPng = 1; break; }
+                    }
+                    if (soi > 0) {
+                        if (isPng) {
+                            for (DWORD ei = bi + 10 + frameSz - 8; ei >= soi + 8; ei--) {
+                                if (memcmp(hdrBuf + ei, "IEND", 4) == 0) { eoi = ei + 8; break; }
+                            }
+                        } else {
+                            for (DWORD ei = bi + 10 + frameSz - 2; ei >= soi + 2; ei--) {
+                                if (hdrBuf[ei] == 0xFF && hdrBuf[ei+1] == 0xD9) { eoi = ei + 2; break; }
+                            }
+                        }
+                        if (eoi > soi) {
+                            DWORD imgLen = eoi - soi;
+                            *outArt = (unsigned char*)malloc(imgLen);
+                            if (*outArt) {
+                                memcpy(*outArt, hdrBuf + soi, imgLen);
+                                *outArtLen = imgLen;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            free(hdrBuf);
+        }
+    }
+    CloseHandle(hFile);
+    return (*outArt != NULL && *outArtLen > 0);
 }
 
 int ReadAudioMetadata(const wchar_t *filePath, QueueTrack *track) {
@@ -356,6 +706,17 @@ int ReadAudioMetadata(const wchar_t *filePath, QueueTrack *track) {
     wcsncpy(track->title, fn, 255);
     wchar_t *dot = wcsrchr(track->title, L'.');
     if (dot) *dot = L'\0';
+
+    const wchar_t *ext = wcsrchr(filePath, L'.');
+    if (ext) {
+        WideCharToMultiByte(CP_UTF8, 0, ext, -1, track->fileExt, sizeof(track->fileExt), NULL, NULL);
+        for (int k = 0; track->fileExt[k]; k++) track->fileExt[k] = (char)tolower((unsigned char)track->fileExt[k]);
+        if (strcmp(track->fileExt, ".m4a") == 0 || strcmp(track->fileExt, ".aac") == 0 || strcmp(track->fileExt, ".alac") == 0) {
+            track->isMp4 = 1;
+        }
+    } else {
+        strcpy(track->fileExt, ".mp3");
+    }
 
     wcscpy(track->artist, L"Unknown Artist");
     wcscpy(track->album, L"Unknown Album");
@@ -373,9 +734,17 @@ int ReadAudioMetadata(const wchar_t *filePath, QueueTrack *track) {
     if (hFile == INVALID_HANDLE_VALUE) return 0;
     track->fileSize = (long)GetFileSize(hFile, NULL);
 
+    if (track->isMp4) {
+        ParseMp4MetadataAndArt(hFile, track->fileSize, track, NULL, NULL);
+        CloseHandle(hFile);
+        return 1;
+    }
+
     unsigned char header[10];
     DWORD bytesRead = 0;
     if (!ReadFile(hFile, header, 10, &bytesRead, NULL) || bytesRead < 10 || memcmp(header, "ID3", 3) != 0) {
+        long mp3Dur = ComputeMp3DurationMs(hFile, 0, track->fileSize);
+        if (mp3Dur > 0) track->durationMs = mp3Dur;
         CloseHandle(hFile);
         return 1;
     }
@@ -386,6 +755,7 @@ int ReadAudioMetadata(const wchar_t *filePath, QueueTrack *track) {
     unsigned char *tagBuf = (unsigned char*)malloc(tagSize);
     if (!tagBuf) { CloseHandle(hFile); return 1; }
 
+    long parsedTlenMs = 0;
     if (ReadFile(hFile, tagBuf, tagSize, &bytesRead, NULL)) {
         unsigned int offset = 0;
         while (offset + 10 <= bytesRead) {
@@ -400,6 +770,12 @@ int ReadAudioMetadata(const wchar_t *filePath, QueueTrack *track) {
             else if (strcmp(frameID, "TPE1") == 0) parse_text_frame(data, frameSize, track->artist, 256);
             else if (strcmp(frameID, "TPE2") == 0) parse_text_frame(data, frameSize, track->albumArtist, 256);
             else if (strcmp(frameID, "TALB") == 0) parse_text_frame(data, frameSize, track->album, 256);
+            else if (strcmp(frameID, "TLEN") == 0) {
+                wchar_t tlenStr[32] = {0};
+                parse_text_frame(data, frameSize, tlenStr, 32);
+                long v = _wtol(tlenStr);
+                if (v > 0) parsedTlenMs = v;
+            }
             else if (strcmp(frameID, "TCMP") == 0) {
                 if (frameSize > 0 && (data[0] == '1' || (frameSize > 1 && data[1] == '1'))) {
                     track->isCompilation = 1;
@@ -430,6 +806,12 @@ int ReadAudioMetadata(const wchar_t *filePath, QueueTrack *track) {
     }
 
     free(tagBuf);
+    if (parsedTlenMs > 0) {
+        track->durationMs = parsedTlenMs;
+    } else {
+        long mp3Dur = ComputeMp3DurationMs(hFile, 10 + tagSize, track->fileSize);
+        if (mp3Dur > 0) track->durationMs = mp3Dur;
+    }
     CloseHandle(hFile);
     return 1;
 }
@@ -877,7 +1259,7 @@ void AddFileToQueue(const wchar_t *filePath) {
     if (!ReadAudioMetadata(filePath, &t)) return;
 
     // Do NOT add music to the queue when it's already on the phone!
-    if (IsDuplicateOnDevice(t.title, t.artist)) {
+    if (IsDuplicateOnDevice(t.title, t.artist, t.album)) {
         g_lastSkippedDuplicates++;
         return;
     }
@@ -1125,8 +1507,14 @@ void ExportSelectedTracks() {
             for (int k = 0; wTitle[k]; ++k) if (wcschr(L"\\/:*?\"<>|", wTitle[k])) wTitle[k] = L'_';
             for (int k = 0; wArtist[k]; ++k) if (wcschr(L"\\/:*?\"<>|", wArtist[k])) wArtist[k] = L'_';
 
+            wchar_t wExt[16] = L".mp3";
+            const char *dotLoc = strrchr(dt->location, '.');
+            if (dotLoc && strlen(dotLoc) < 12) {
+                MultiByteToWideChar(CP_UTF8, 0, dotLoc, -1, wExt, 16);
+            }
+
             wchar_t outPath[MAX_PATH];
-            swprintf(outPath, MAX_PATH, L"%ls\\%ls - %ls.mp3", destFolder, wArtist, wTitle);
+            swprintf(outPath, MAX_PATH, L"%ls\\%ls - %ls%ls", destFolder, wArtist, wTitle, wExt);
 
             FILE *fOut = _wfopen(outPath, L"wb");
             if (fOut) {
@@ -1155,6 +1543,7 @@ int LoadLocalCachedLibrary() {
     if (!pSqlOpen || !pSqlPrepare) return 0;
     sqlite3 *db = NULL;
     if (pSqlOpen(g_localDbPath, &db) != 0 || !db) return 0;
+    if (pSqlExec) pSqlExec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
 
     if (!g_deviceTracks) {
         g_deviceTracks = (DeviceTrack*)malloc(sizeof(DeviceTrack) * MAX_DEVICE_TRACKS);
@@ -1201,6 +1590,7 @@ int LoadLocalCachedLibrary() {
             snprintf(dt->album, sizeof(dt->album), "%s", al ? al : "");
             NormalizeStr(dt->title, dt->normTitle, sizeof(dt->normTitle));
             NormalizeStr(dt->artist, dt->normArtist, sizeof(dt->normArtist));
+            NormalizeStr(dt->album, dt->normAlbum, sizeof(dt->normAlbum));
             snprintf(dt->location, sizeof(dt->location), "%s", loc ? loc : "");
             snprintf(dt->remoteDir, sizeof(dt->remoteDir), "%s", dir ? dir : "iTunes_Control/Music/F00");
             snprintf(dt->artworkToken, sizeof(dt->artworkToken), "%s", tok ? tok : "");
@@ -1341,6 +1731,12 @@ int LoadDeviceLibrary() {
     AppleSession sess;
     if (!Apple_StartSession(&sess, g_currentDeviceId, g_currentDeviceUdid)) return 0;
 
+    char localWal[MAX_PATH], localShm[MAX_PATH];
+    snprintf(localWal, sizeof(localWal), "%s-wal", g_localDbPath);
+    snprintf(localShm, sizeof(localShm), "%s-shm", g_localDbPath);
+    DeleteFileA(localWal);
+    DeleteFileA(localShm);
+
     unsigned long long file = 0;
     int r = Apple_AfcOpenFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb", AFC_MODE_RDONLY, &file);
     if (r == 0 && file) {
@@ -1359,6 +1755,8 @@ int LoadDeviceLibrary() {
             fclose(localF);
         }
         Apple_AfcCloseFile(&sess, file);
+        DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal", localWal);
+        DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm", localShm);
     }
 
     int ok = LoadLocalCachedLibrary();
@@ -1416,62 +1814,525 @@ DWORD WINAPI DeviceMonitorThread(LPVOID param) {
     return 0;
 }
 
-// Apple MediaLibrary Calibrated Section Order Mapping
-static long long GetSectionOrder(char c, long long pid) {
-    static const int bases[26] = {
-        20, 110, 200, 280, 360, 410,
-        450, 490, 540, 590, 615, 640,
-        700, 735, 760, 800, 840, 920,
-        980, 1080, 1120, 1140, 1160, 1180,
-        1195, 1205
-    };
-    c = (char)toupper((unsigned char)c);
-    int hi = 1210;
-    if (c >= 'A' && c <= 'Z') {
-        hi = bases[c - 'A'];
+// Decode one UTF-8 codepoint from s[*idx] and advance *idx
+static unsigned int NextUtf8Codepoint(const unsigned char *s, int *idx) {
+    unsigned char b0 = s[*idx];
+    if (b0 < 0x80) {
+        (*idx)++;
+        return b0;
     }
-    return (((long long)hi) << 32) | (pid & 0xFFFFFFFF);
+    if ((b0 & 0xE0) == 0xC0 && (s[*idx + 1] & 0xC0) == 0x80) {
+        unsigned int cp = ((b0 & 0x1F) << 6) | (s[*idx + 1] & 0x3F);
+        (*idx) += 2;
+        return cp;
+    }
+    if ((b0 & 0xF0) == 0xE0 && (s[*idx + 1] & 0xC0) == 0x80 && (s[*idx + 2] & 0xC0) == 0x80) {
+        unsigned int cp = ((b0 & 0x0F) << 12) | ((s[*idx + 1] & 0x3F) << 6) | (s[*idx + 2] & 0x3F);
+        (*idx) += 3;
+        return cp;
+    }
+    if ((b0 & 0xF8) == 0xF0 && (s[*idx + 1] & 0xC0) == 0x80 && (s[*idx + 2] & 0xC0) == 0x80 && (s[*idx + 3] & 0xC0) == 0x80) {
+        unsigned int cp = ((b0 & 0x07) << 18) | ((s[*idx + 1] & 0x3F) << 12) | ((s[*idx + 2] & 0x3F) << 6) | (s[*idx + 3] & 0x3F);
+        (*idx) += 4;
+        return cp;
+    }
+    (*idx)++;
+    return b0;
 }
 
-static void CapitalizeSort(const char *in, char *out, int maxLen) {
-    if (!in || !out || maxLen <= 0) return;
-    strncpy(out, in, maxLen - 1);
-    out[maxLen - 1] = '\0';
-    if (out[0] >= 'a' && out[0] <= 'z') {
-        out[0] = (char)toupper((unsigned char)out[0]);
+// Fold codepoint to uppercase ASCII letter/digit, 0 if ignorable punctuation/space, or -1 if non-Latin script
+static int FoldCodepointToSortChar(unsigned int cp) {
+    if (cp >= 'a' && cp <= 'z') return (int)(cp - 32);
+    if (cp >= 'A' && cp <= 'Z') return (int)cp;
+    if (cp >= '0' && cp <= '9') return (int)cp;
+
+    // Latin-1 Supplement
+    if ((cp >= 0xC0 && cp <= 0xC6) || (cp >= 0xE0 && cp <= 0xE6)) return 'A';
+    if (cp == 0xC7 || cp == 0xE7) return 'C';
+    if ((cp >= 0xC8 && cp <= 0xCB) || (cp >= 0xE8 && cp <= 0xEB)) return 'E';
+    if ((cp >= 0xCC && cp <= 0xCF) || (cp >= 0xEC && cp <= 0xEF)) return 'I';
+    if (cp == 0xD0 || cp == 0xF0) return 'D';
+    if (cp == 0xD1 || cp == 0xF1) return 'N';
+    if ((cp >= 0xD2 && cp <= 0xD6) || cp == 0xD8 || (cp >= 0xF2 && cp <= 0xF6) || cp == 0xF8) return 'O';
+    if ((cp >= 0xD9 && cp <= 0xDC) || (cp >= 0xF9 && cp <= 0xFC)) return 'U';
+    if (cp == 0xDD || cp == 0xFD || cp == 0xFF || cp == 0x178) return 'Y';
+    if (cp == 0xDF || cp == 0x17F) return 'S';
+    if (cp == 0xDE || cp == 0xFE) return 'T';
+
+    // Latin Extended-A
+    if (cp >= 0x100 && cp <= 0x105) return 'A';
+    if (cp >= 0x106 && cp <= 0x10D) return 'C';
+    if (cp >= 0x10E && cp <= 0x111) return 'D';
+    if (cp >= 0x112 && cp <= 0x11B) return 'E';
+    if (cp >= 0x11C && cp <= 0x123) return 'G';
+    if (cp >= 0x124 && cp <= 0x127) return 'H';
+    if (cp >= 0x128 && cp <= 0x131) return 'I';
+    if (cp >= 0x134 && cp <= 0x135) return 'J';
+    if (cp >= 0x136 && cp <= 0x138) return 'K';
+    if (cp >= 0x139 && cp <= 0x142) return 'L';
+    if (cp >= 0x143 && cp <= 0x14B) return 'N';
+    if (cp >= 0x14C && cp <= 0x151) return 'O';
+    if (cp >= 0x154 && cp <= 0x159) return 'R';
+    if (cp >= 0x15A && cp <= 0x161) return 'S';
+    if (cp >= 0x162 && cp <= 0x167) return 'T';
+    if (cp >= 0x168 && cp <= 0x173) return 'U';
+    if (cp >= 0x174 && cp <= 0x175) return 'W';
+    if (cp >= 0x176 && cp <= 0x177) return 'Y';
+    if (cp >= 0x179 && cp <= 0x17E) return 'Z';
+    if (cp == 0x192) return 'F';
+
+    // Punctuation, whitespace, smart quotes/dashes
+    if (cp <= 0x2F || (cp >= 0x3A && cp <= 0x40) || (cp >= 0x5B && cp <= 0x60) ||
+        (cp >= 0x7B && cp <= 0xBF) || (cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x3000 && cp <= 0x303F)) {
+        return 0;
     }
+    return -1;
+}
+
+// Apple MediaLibrary section bucket: 0..25 = A..Z, 26 = '#' (digits/non-Latin), 27 = empty
+static int ComputeSectionFromText(const char *utf8) {
+    if (!utf8 || !utf8[0]) return 27;
+    const unsigned char *s = (const unsigned char *)utf8;
+    int i = 0;
+    while (s[i]) {
+        unsigned int cp = NextUtf8Codepoint(s, &i);
+        int f = FoldCodepointToSortChar(cp);
+        if (f == 0) continue;
+        if (f >= 'A' && f <= 'Z') return f - 'A';
+        return 26;
+    }
+    return 26;
+}
+
+static void GetEyeChoonsConfigDir(char *outDir, int maxLen) {
+    char appData[MAX_PATH] = {0};
+    if (GetEnvironmentVariableA("APPDATA", appData, MAX_PATH) > 0) {
+        snprintf(outDir, maxLen, "%s\\EyeChoons", appData);
+        CreateDirectoryA(outDir, NULL);
+    } else {
+        snprintf(outDir, maxLen, ".");
+    }
+}
+
+static void LoadSortOverrides(void) {
+    g_sortOverrideCount = 0;
+    char dir[MAX_PATH], path[MAX_PATH];
+    GetEyeChoonsConfigDir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s\\sort_overrides.txt", dir);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char line[600];
+    while (fgets(line, sizeof(line), fp) && g_sortOverrideCount < MAX_SORT_OVERRIDES) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '#') continue;
+        char *arrow = strstr(p, "=>");
+        if (!arrow) continue;
+        *arrow = '\0';
+        char *lhs = p;
+        char *rhs = arrow + 2;
+        size_t lLen = strlen(lhs);
+        while (lLen > 0 && (lhs[lLen - 1] == ' ' || lhs[lLen - 1] == '\t')) lhs[--lLen] = '\0';
+        while (*rhs == ' ' || *rhs == '\t') rhs++;
+        size_t rLen = strlen(rhs);
+        while (rLen > 0 && (rhs[rLen - 1] == ' ' || rhs[rLen - 1] == '\t')) rhs[--rLen] = '\0';
+        if (lhs[0] && rhs[0]) {
+            strncpy(g_sortOverrides[g_sortOverrideCount].matchName, lhs, 255);
+            g_sortOverrides[g_sortOverrideCount].matchName[255] = '\0';
+            strncpy(g_sortOverrides[g_sortOverrideCount].sortAs, rhs, 255);
+            g_sortOverrides[g_sortOverrideCount].sortAs[255] = '\0';
+            g_sortOverrideCount++;
+        }
+    }
+    fclose(fp);
+}
+
+static void SaveSortOverridesFromText(const char *utf8Text) {
+    char dir[MAX_PATH], path[MAX_PATH];
+    GetEyeChoonsConfigDir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s\\sort_overrides.txt", dir);
+    FILE *fp = fopen(path, "wb");
+    if (fp) {
+        if (utf8Text) fwrite(utf8Text, 1, strlen(utf8Text), fp);
+        fclose(fp);
+    }
+    LoadSortOverrides();
+}
+
+static void LoadAppSettings(void) {
+    char dir[MAX_PATH], path[MAX_PATH];
+    GetEyeChoonsConfigDir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s\\settings.ini", dir);
+    g_sortRegime = (SortRegime)GetPrivateProfileIntA("Sorting", "Regime", SORT_REGIME_APPLE, path);
+    if (g_sortRegime < 0 || g_sortRegime > SORT_REGIME_STRIP_TRACK_NUMS) g_sortRegime = SORT_REGIME_APPLE;
+    g_transcodeMode = (TranscodeMode)GetPrivateProfileIntA("Sync", "TranscodeMode", TRANSCODE_OFF, path);
+    if (g_transcodeMode < 0 || g_transcodeMode > TRANSCODE_AUTO_128) g_transcodeMode = TRANSCODE_OFF;
+    LoadSortOverrides();
+}
+
+static void SaveAppSettings(void) {
+    char dir[MAX_PATH], path[MAX_PATH], buf[32];
+    GetEyeChoonsConfigDir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s\\settings.ini", dir);
+    snprintf(buf, sizeof(buf), "%d", (int)g_sortRegime);
+    WritePrivateProfileStringA("Sorting", "Regime", buf, path);
+    snprintf(buf, sizeof(buf), "%d", (int)g_transcodeMode);
+    WritePrivateProfileStringA("Sync", "TranscodeMode", buf, path);
+}
+
+static const char *FindCustomSortOverride(const char *rawUtf8) {
+    if (!rawUtf8 || !rawUtf8[0]) return NULL;
+    for (int i = 0; i < g_sortOverrideCount; i++) {
+        if (strcmp(rawUtf8, g_sortOverrides[i].matchName) == 0) {
+            return g_sortOverrides[i].sortAs;
+        }
+    }
+    return NULL;
+}
+
+// Map TranscodeMode -> AAC target bitrate (kbps) and lossy re-encode cutoff (kbps)
+static int GetTranscodeModeParams(TranscodeMode mode, int *outTargetKbps, int *outLossyThresholdKbps) {
+    int targetKbps = 192;
+    int thresholdKbps = 220;
+    switch (mode) {
+    case TRANSCODE_AUTO_256: targetKbps = 256; thresholdKbps = 270; break;
+    case TRANSCODE_AUTO_192: targetKbps = 192; thresholdKbps = 220; break;
+    case TRANSCODE_AUTO_160: targetKbps = 160; thresholdKbps = 192; break;
+    case TRANSCODE_AUTO_128: targetKbps = 128; thresholdKbps = 160; break;
+    default: return 0;
+    }
+    if (outTargetKbps) *outTargetKbps = targetKbps;
+    if (outLossyThresholdKbps) *outLossyThresholdKbps = thresholdKbps;
+    return 1;
+}
+
+static int IsLosslessAudioExt(const char *ext) {
+    if (!ext || !ext[0]) return 0;
+    return (_stricmp(ext, ".flac") == 0 || _stricmp(ext, ".alac") == 0 ||
+            _stricmp(ext, ".wav") == 0 || _stricmp(ext, ".aiff") == 0 || _stricmp(ext, ".aif") == 0);
+}
+
+// Determine whether a queued track should be lossy-transcoded to AAC-LC (.m4a)
+static int ShouldTranscodeTrack(const QueueTrack *t, int *outTargetKbps) {
+    int targetKbps = 0, lossyThresholdKbps = 0;
+    if (!t || !GetTranscodeModeParams(g_transcodeMode, &targetKbps, &lossyThresholdKbps)) return 0;
+    if (outTargetKbps) *outTargetKbps = targetKbps;
+
+    if (IsLosslessAudioExt(t->fileExt)) return 1;
+
+    long dur = t->durationMs > 0 ? t->durationMs : 210000;
+    long estKbps = (long)(((long long)t->fileSize * 8LL) / dur);
+    return (estKbps > lossyThresholdKbps) ? 1 : 0;
+}
+
+// Determine whether an existing iPhone library track qualifies for AAC-LC re-encoding
+static int ShouldReencodeDeviceTrack(const char *location, int audioFormat, long long fileSize, long long durationMs, int dbBitRate, TranscodeMode mode, int *outTargetKbps, int *outIsLossless) {
+    int targetKbps = 0, lossyThresholdKbps = 0;
+    if (!location || !location[0] || !GetTranscodeModeParams(mode, &targetKbps, &lossyThresholdKbps)) return 0;
+    if (outTargetKbps) *outTargetKbps = targetKbps;
+
+    const char *dot = strrchr(location, '.');
+    int isLossless = (audioFormat == 601 || (dot && IsLosslessAudioExt(dot))) ? 1 : 0;
+    if (outIsLossless) *outIsLossless = isLossless;
+    if (isLossless) return 1;
+
+    long long estKbps = 0;
+    if (durationMs > 0 && fileSize > 0) {
+        estKbps = (fileSize * 8LL) / durationMs;
+    } else if (dbBitRate > 0) {
+        estKbps = dbBitRate;
+    }
+    return (estKbps > (long long)lossyThresholdKbps) ? 1 : 0;
+}
+
+// Native Windows Media Foundation AAC-LC transcoder (src -> temp .m4a)
+static int MFTranscodeToM4A(const wchar_t *srcPath, const wchar_t *dstPath, UINT32 targetBitrateBps) {
+    HRESULT hrCo = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int didCoInit = SUCCEEDED(hrCo);
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(hr)) {
+        if (didCoInit) CoUninitialize();
+        return 0;
+    }
+
+    IMFSourceReader *pReader = NULL;
+    IMFSinkWriter *pWriter = NULL;
+    IMFMediaType *pPcmReq = NULL;
+    IMFMediaType *pPcmActual = NULL;
+    IMFMediaType *pOutType = NULL;
+    DWORD streamIdx = 0;
+
+    hr = MFCreateSourceReaderFromURL(srcPath, NULL, &pReader);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = IMFSourceReader_SetStreamSelection(pReader, MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (FAILED(hr)) goto cleanup;
+    hr = IMFSourceReader_SetStreamSelection(pReader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = MFCreateMediaType(&pPcmReq);
+    if (FAILED(hr)) goto cleanup;
+    IMFMediaType_SetGUID(pPcmReq, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(pPcmReq, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+    IMFMediaType_SetUINT32(pPcmReq, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFMediaType_SetUINT32(pPcmReq, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    IMFMediaType_SetUINT32(pPcmReq, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+    hr = IMFSourceReader_SetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, pPcmReq);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = IMFSourceReader_GetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &pPcmActual);
+    if (FAILED(hr)) goto cleanup;
+
+    UINT32 sr = 44100, ch = 2;
+    IMFMediaType_GetUINT32(pPcmActual, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
+    IMFMediaType_GetUINT32(pPcmActual, &MF_MT_AUDIO_NUM_CHANNELS, &ch);
+    if (ch > 2) ch = 2;
+    if (sr != 44100 && sr != 48000) sr = 44100;
+
+    hr = MFCreateSinkWriterFromURL(dstPath, NULL, NULL, &pWriter);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = MFCreateMediaType(&pOutType);
+    if (FAILED(hr)) goto cleanup;
+    IMFMediaType_SetGUID(pOutType, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(pOutType, &MF_MT_SUBTYPE, &MFAudioFormat_AAC);
+    IMFMediaType_SetUINT32(pOutType, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFMediaType_SetUINT32(pOutType, &MF_MT_AUDIO_SAMPLES_PER_SECOND, sr);
+    IMFMediaType_SetUINT32(pOutType, &MF_MT_AUDIO_NUM_CHANNELS, ch);
+    IMFMediaType_SetUINT32(pOutType, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, targetBitrateBps / 8);
+
+    hr = IMFSinkWriter_AddStream(pWriter, pOutType, &streamIdx);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = IMFSinkWriter_SetInputMediaType(pWriter, streamIdx, pPcmActual, NULL);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = IMFSinkWriter_BeginWriting(pWriter);
+    if (FAILED(hr)) goto cleanup;
+
+    while (1) {
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        IMFSample *pSample = NULL;
+        hr = IMFSourceReader_ReadSample(pReader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, &flags, &ts, &pSample);
+        if (FAILED(hr)) break;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+            if (pSample) IMFSample_Release(pSample);
+            hr = S_OK;
+            break;
+        }
+        if (pSample) {
+            hr = IMFSinkWriter_WriteSample(pWriter, streamIdx, pSample);
+            IMFSample_Release(pSample);
+            if (FAILED(hr)) break;
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        hr = IMFSinkWriter_Finalize(pWriter);
+    }
+
+cleanup:
+    if (pOutType) IMFMediaType_Release(pOutType);
+    if (pPcmActual) IMFMediaType_Release(pPcmActual);
+    if (pPcmReq) IMFMediaType_Release(pPcmReq);
+    if (pWriter) IMFSinkWriter_Release(pWriter);
+    if (pReader) IMFSourceReader_Release(pReader);
+    MFShutdown();
+    if (didCoInit) CoUninitialize();
+    return SUCCEEDED(hr);
+}
+
+// Compute default sort string honoring active g_sortRegime & custom overrides
+static void ComputeDefaultSortTextForRole(const char *inUtf8, char *outSort, int maxLen, int isTitle) {
+    if (!inUtf8 || !outSort || maxLen <= 0) return;
+
+    const char *ovr = FindCustomSortOverride(inUtf8);
+    if (ovr) {
+        strncpy(outSort, ovr, (size_t)(maxLen - 1));
+        outSort[maxLen - 1] = '\0';
+        return;
+    }
+
+    const char *p = inUtf8;
+    while (*p == ' ' || *p == '\t') p++;
+
+    // Optionally strip leading track numbers ("01 ", "1-02 ", "03 - ") on titles
+    if (isTitle && g_sortRegime == SORT_REGIME_STRIP_TRACK_NUMS) {
+        const char *q = p;
+        if (isdigit((unsigned char)*q)) {
+            while (isdigit((unsigned char)*q)) q++;
+            if (*q == '-' && isdigit((unsigned char)q[1])) {
+                q++;
+                while (isdigit((unsigned char)*q)) q++;
+            }
+            while (*q == ' ' || *q == '.' || *q == '-') q++;
+            if (*q != '\0' && q != p && (q[-1] == ' ' || q[-1] == '.' || q[-1] == '-')) {
+                p = q;
+            }
+        }
+    }
+
+    const char *after = p;
+    if (g_sortRegime != SORT_REGIME_LITERAL) {
+        if (_strnicmp(p, "The ", 4) == 0) after = p + 4;
+        else if (_strnicmp(p, "An ", 3) == 0) after = p + 3;
+        else if (_strnicmp(p, "A ", 2) == 0) after = p + 2;
+        while (after != p && (*after == ' ' || *after == '\t')) after++;
+    }
+    const char *chosen = (*after != '\0') ? after : p;
+
+    strncpy(outSort, chosen, (size_t)(maxLen - 1));
+    outSort[maxLen - 1] = '\0';
+}
+
+static void ComputeDefaultSortText(const char *inUtf8, char *outSort, int maxLen) {
+    ComputeDefaultSortTextForRole(inUtf8, outSort, maxLen, 0);
+}
+
+static void BuildNormSortKeyStr(const char *utf8, char *outKey, int maxLen) {
+    if (!outKey || maxLen <= 0) return;
+    outKey[0] = '\0';
+    if (!utf8 || !utf8[0]) return;
+
+    const unsigned char *s = (const unsigned char *)utf8;
+    int i = 0, o = 0, started = 0, prevSpace = 0;
+    while (s[i] && o < maxLen - 5) {
+        int startIdx = i;
+        unsigned int cp = NextUtf8Codepoint(s, &i);
+        int f = FoldCodepointToSortChar(cp);
+        if (f == 0) {
+            if (started && !prevSpace) {
+                outKey[o++] = ' ';
+                prevSpace = 1;
+            }
+            continue;
+        }
+        started = 1;
+        prevSpace = 0;
+        if (f > 0) {
+            outKey[o++] = (char)f;
+        } else {
+            int byteLen = i - startIdx;
+            if (o + byteLen < maxLen - 1) {
+                memcpy(outKey + o, s + startIdx, (size_t)byteLen);
+                o += byteLen;
+            }
+        }
+    }
+    while (o > 0 && outKey[o - 1] == ' ') o--;
+    outKey[o] = '\0';
+}
+
+typedef struct {
+    char *name;
+    char *normKey;
+    int section;
+} SortMapEntry;
+
+static int NaturalStrCmp(const char *a, const char *b) {
+    const unsigned char *pa = (const unsigned char *)a;
+    const unsigned char *pb = (const unsigned char *)b;
+    while (*pa && *pb) {
+        if (*pa >= '0' && *pa <= '9' && *pb >= '0' && *pb <= '9') {
+            while (*pa == '0') pa++;
+            while (*pb == '0') pb++;
+            const unsigned char *ea = pa;
+            const unsigned char *eb = pb;
+            while (*ea >= '0' && *ea <= '9') ea++;
+            while (*eb >= '0' && *eb <= '9') eb++;
+            int lenA = (int)(ea - pa);
+            int lenB = (int)(eb - pb);
+            if (lenA != lenB) return lenA - lenB;
+            while (pa < ea) {
+                if (*pa != *pb) return (int)*pa - (int)*pb;
+                pa++;
+                pb++;
+            }
+            continue;
+        }
+        if (*pa != *pb) return (int)*pa - (int)*pb;
+        pa++;
+        pb++;
+    }
+    if (*pa != *pb) return *pa ? 1 : -1;
+    return 0;
+}
+
+static int CompareSortEntries(const void *pa, const void *pb) {
+    const SortMapEntry *ea = (const SortMapEntry *)pa;
+    const SortMapEntry *eb = (const SortMapEntry *)pb;
+    int numFirst = (g_sortRegime == SORT_REGIME_NUMBERS_FIRST);
+    int buckA = numFirst ? ((ea->section == 26) ? 0 : 1) : ((ea->section == 26) ? 1 : 0);
+    int buckB = numFirst ? ((eb->section == 26) ? 0 : 1) : ((eb->section == 26) ? 1 : 0);
+    if (buckA != buckB) return buckA - buckB;
+
+    int cmp = NaturalStrCmp(ea->normKey, eb->normKey);
+    if (cmp != 0) return cmp;
+    int icmp = _stricmp(ea->name, eb->name);
+    if (icmp != 0) return icmp;
+    return strcmp(ea->name, eb->name);
+}
+
+static int CompareRawStrings(const void *pa, const void *pb) {
+    const char *const *sa = (const char *const *)pa;
+    const char *const *sb = (const char *const *)pb;
+    return strcmp(*sa, *sb);
+}
+
+static int BuildAppleSortKeyBlob(const char *utf8, int section, unsigned char *outBlob, int maxBlob) {
+    if (!outBlob || maxBlob < 8) return 0;
+    int o = 0;
+    outBlob[o++] = (section >= 26) ? 0x31 : 0x30;
+    const unsigned char *s = (const unsigned char *)(utf8 ? utf8 : "");
+    int i = 0;
+    while (s[i] && o < maxBlob - 5) {
+        int startIdx = i;
+        unsigned int cp = NextUtf8Codepoint(s, &i);
+        int f = FoldCodepointToSortChar(cp);
+        if (f >= 'A' && f <= 'Z') {
+            outBlob[o++] = (unsigned char)(0x2B + 2 * (f - 'A'));
+        } else if (f >= '0' && f <= '9') {
+            outBlob[o++] = 0x10;
+            outBlob[o++] = (unsigned char)(0x02 + (f - '0'));
+        } else if (cp == ' ') {
+            outBlob[o++] = 0x04;
+        } else if (cp == '-') {
+            outBlob[o++] = 0x05;
+        } else if (cp == '&') {
+            outBlob[o++] = 0x06;
+        } else if (f < 0) {
+            int blen = i - startIdx;
+            for (int k = 0; k < blen && o < maxBlob - 4; k++) {
+                outBlob[o++] = s[startIdx + k];
+            }
+        }
+    }
+    outBlob[o++] = 0x01;
+    outBlob[o++] = 0x01;
+    outBlob[o++] = 0x00;
+    return o;
 }
 
 static void EncodeGroupingKey(const char *src, char *hexOut, int maxHexLen) {
     if (!src || !hexOut || maxHexLen < 8) return;
-    hexOut[0] = '\0';
     unsigned char temp[512];
-    int o = 0;
-    for (int i = 0; src[i] && o < (int)sizeof(temp) - 2; i++) {
-        unsigned char c = (unsigned char)src[i];
-        unsigned char u = 0;
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-            u = (unsigned char)toupper(c);
-        } else if (c == 0xC3 && src[i+1]) { // UTF-8 Latin-1 Supplement accented characters
-            unsigned char c2 = (unsigned char)src[++i];
-            if ((c2 >= 0x80 && c2 <= 0x85) || (c2 >= 0xA0 && c2 <= 0xA5)) u = 'A';
-            else if ((c2 >= 0x88 && c2 <= 0x8B) || (c2 >= 0xA8 && c2 <= 0xAB)) u = 'E';
-            else if ((c2 >= 0x8C && c2 <= 0x8F) || (c2 >= 0xAC && c2 <= 0xAF)) u = 'I';
-            else if ((c2 >= 0x92 && c2 <= 0x96) || (c2 >= 0xB2 && c2 <= 0xB6)) u = 'O';
-            else if ((c2 >= 0x99 && c2 <= 0x9C) || (c2 >= 0xB9 && c2 <= 0xBC)) u = 'U';
-            else if (c2 == 0x91 || c2 == 0xB1) u = 'N';
-            else if (c2 == 0x87 || c2 == 0xA7) u = 'C';
-        }
+    const unsigned char *s = (const unsigned char *)src;
+    int i = 0, o = 0;
+    while (s[i] && o < (int)sizeof(temp) - 2) {
+        unsigned int cp = NextUtf8Codepoint(s, &i);
+        int u = FoldCodepointToSortChar(cp);
         if (u >= 'A' && u <= 'Z') {
             temp[o++] = (unsigned char)(0x2B + 2 * (u - 'A'));
-        } else if (c == ' ') {
+        } else if (cp == ' ') {
             temp[o++] = 0x04;
-        } else if (c >= '0' && c <= '9') {
+        } else if (u >= '0' && u <= '9') {
             temp[o++] = 0x10;
-            temp[o++] = (unsigned char)(0x02 + (c - '0'));
-        } else if (c == '&') {
+            temp[o++] = (unsigned char)(0x02 + (u - '0'));
+        } else if (cp == '&') {
             temp[o++] = 0x06;
-        } else if (c == '-') {
+        } else if (cp == '-') {
             temp[o++] = 0x05;
         }
     }
@@ -1479,8 +2340,8 @@ static void EncodeGroupingKey(const char *src, char *hexOut, int maxHexLen) {
         int ho = 0;
         hexOut[ho++] = 'X';
         hexOut[ho++] = '\'';
-        for (int i = 0; i < o; i++) {
-            sprintf(hexOut + ho, "%02X", temp[i]);
+        for (int k = 0; k < o; k++) {
+            sprintf(hexOut + ho, "%02X", temp[k]);
             ho += 2;
         }
         hexOut[ho++] = '\'';
@@ -1488,6 +2349,252 @@ static void EncodeGroupingKey(const char *src, char *hexOut, int maxHexLen) {
     } else {
         strcpy(hexOut, "X''");
     }
+}
+
+typedef struct {
+    long long pid;
+    char *sortVal;
+} PendingSortUpdate;
+
+static void NormalizeTableSortColumn(sqlite3 *db, const char *selectSql, const char *updateSql, int isTitle) {
+    if (!pSqlPrepare || !pSqlBindText) return;
+    sqlite3_stmt *st = NULL;
+    if (pSqlPrepare(db, selectSql, -1, &st, NULL) != 0 || !st) return;
+
+    int cap = 256, count = 0;
+    PendingSortUpdate *updates = (PendingSortUpdate *)malloc(sizeof(PendingSortUpdate) * cap);
+    if (!updates) { pSqlFinalize(st); return; }
+
+    while (pSqlStep(st) == 100) {
+        long long pid = pSqlColInt64(st, 0);
+        const char *raw = (const char *)pSqlColText(st, 1);
+        const char *curSort = (const char *)pSqlColText(st, 2);
+        if (!raw || !raw[0]) continue;
+
+        char defSort[1024];
+        ComputeDefaultSortTextForRole(raw, defSort, sizeof(defSort), isTitle);
+        const char *ovr = FindCustomSortOverride(raw);
+
+        int needsUpdate = 0;
+        if (ovr && (!curSort || strcmp(curSort, ovr) != 0)) {
+            needsUpdate = 1;
+        } else if (!curSort || !curSort[0]) {
+            needsUpdate = 1;
+        } else if (g_sortRegime == SORT_REGIME_LITERAL) {
+            if (strcmp(curSort, raw) != 0) {
+                char artStripped[1024] = {0};
+                if (_strnicmp(raw, "The ", 4) == 0 && raw[4]) {
+                    snprintf(artStripped, sizeof(artStripped), "%s", raw + 4);
+                } else if (_strnicmp(raw, "An ", 3) == 0 && raw[3]) {
+                    snprintf(artStripped, sizeof(artStripped), "%s", raw + 3);
+                } else if (_strnicmp(raw, "A ", 2) == 0 && raw[2]) {
+                    snprintf(artStripped, sizeof(artStripped), "%s", raw + 2);
+                }
+                if (artStripped[0] && strcmp(curSort, artStripped) == 0) {
+                    needsUpdate = 1;
+                }
+            }
+        } else {
+            if (strcmp(curSort, raw) == 0 && strcmp(defSort, raw) != 0) {
+                needsUpdate = 1;
+            } else if (isTitle && g_sortRegime == SORT_REGIME_STRIP_TRACK_NUMS && strcmp(defSort, curSort) != 0) {
+                char artOnly[1024] = {0};
+                if (_strnicmp(raw, "The ", 4) == 0 && raw[4]) {
+                    snprintf(artOnly, sizeof(artOnly), "%s", raw + 4);
+                } else if (_strnicmp(raw, "An ", 3) == 0 && raw[3]) {
+                    snprintf(artOnly, sizeof(artOnly), "%s", raw + 3);
+                } else if (_strnicmp(raw, "A ", 2) == 0 && raw[2]) {
+                    snprintf(artOnly, sizeof(artOnly), "%s", raw + 2);
+                } else {
+                    snprintf(artOnly, sizeof(artOnly), "%s", raw);
+                }
+                if (strcmp(curSort, artOnly) == 0) needsUpdate = 1;
+            }
+        }
+        if (needsUpdate) {
+            if (count >= cap) {
+                cap *= 2;
+                PendingSortUpdate *grown = (PendingSortUpdate *)realloc(updates, sizeof(PendingSortUpdate) * cap);
+                if (!grown) break;
+                updates = grown;
+            }
+            updates[count].pid = pid;
+            updates[count].sortVal = _strdup(defSort);
+            if (updates[count].sortVal) count++;
+        }
+    }
+    pSqlFinalize(st);
+
+    if (count > 0) {
+        sqlite3_stmt *up = NULL;
+        if (pSqlPrepare(db, updateSql, -1, &up, NULL) == 0 && up) {
+            for (int i = 0; i < count; i++) {
+                pSqlBindText(up, 1, updates[i].sortVal, -1, SQLITE_TRANSIENT_CB);
+                pSqlBindInt64(up, 2, updates[i].pid);
+                pSqlStep(up);
+                if (pSqlReset) pSqlReset(up);
+            }
+            pSqlFinalize(up);
+        }
+    }
+    for (int i = 0; i < count; i++) free(updates[i].sortVal);
+    free(updates);
+}
+
+static void CollectSortStringsFromQuery(sqlite3 *db, const char *sql, char ***arr, int *count, int *cap) {
+    sqlite3_stmt *st = NULL;
+    if (pSqlPrepare(db, sql, -1, &st, NULL) != 0 || !st) return;
+    while (pSqlStep(st) == 100) {
+        const char *txt = (const char *)pSqlColText(st, 0);
+        if (!txt || !txt[0]) continue;
+        if (*count >= *cap) {
+            int newCap = (*cap == 0) ? 1024 : (*cap * 2);
+            char **grown = (char **)realloc(*arr, sizeof(char *) * newCap);
+            if (!grown) break;
+            *arr = grown;
+            *cap = newCap;
+        }
+        char *dup = _strdup(txt);
+        if (dup) (*arr)[(*count)++] = dup;
+    }
+    pSqlFinalize(st);
+}
+
+// Rebuild Apple MediaLibrary sort_map and all entity *_order / *_order_section / item_search columns
+static int RebuildSortMapAndOrders(sqlite3 *db) {
+    if (!db || !pSqlPrepare || !pSqlExec || !pSqlBindText || !pSqlBindInt64 || !pSqlBindBlob) return 0;
+
+    // 1. Ensure sort_* columns match the active sorting regime & custom overrides
+    NormalizeTableSortColumn(db,
+        "SELECT item_pid, title, sort_title FROM item_extra;",
+        "UPDATE item_extra SET sort_title = ?1 WHERE item_pid = ?2;", 1);
+    NormalizeTableSortColumn(db,
+        "SELECT album_pid, album, sort_album FROM album;",
+        "UPDATE album SET sort_album = ?1 WHERE album_pid = ?2;", 0);
+    NormalizeTableSortColumn(db,
+        "SELECT album_artist_pid, album_artist, sort_album_artist FROM album_artist;",
+        "UPDATE album_artist SET sort_album_artist = ?1 WHERE album_artist_pid = ?2;", 0);
+    NormalizeTableSortColumn(db,
+        "SELECT item_artist_pid, item_artist, sort_item_artist FROM item_artist;",
+        "UPDATE item_artist SET sort_item_artist = ?1 WHERE item_artist_pid = ?2;", 0);
+    NormalizeTableSortColumn(db,
+        "SELECT composer_pid, composer, sort_composer FROM composer;",
+        "UPDATE composer SET sort_composer = ?1 WHERE composer_pid = ?2;", 0);
+
+    // 2. Collect all raw and sort strings across all sortable entities
+    char **rawList = NULL;
+    int rawCount = 0, rawCap = 0;
+    const char *queries[] = {
+        "SELECT DISTINCT title FROM item_extra WHERE title IS NOT NULL AND title != '';",
+        "SELECT DISTINCT sort_title FROM item_extra WHERE sort_title IS NOT NULL AND sort_title != '';",
+        "SELECT DISTINCT album FROM album WHERE album IS NOT NULL AND album != '';",
+        "SELECT DISTINCT sort_album FROM album WHERE sort_album IS NOT NULL AND sort_album != '';",
+        "SELECT DISTINCT album_artist FROM album_artist WHERE album_artist IS NOT NULL AND album_artist != '';",
+        "SELECT DISTINCT sort_album_artist FROM album_artist WHERE sort_album_artist IS NOT NULL AND sort_album_artist != '';",
+        "SELECT DISTINCT item_artist FROM item_artist WHERE item_artist IS NOT NULL AND item_artist != '';",
+        "SELECT DISTINCT sort_item_artist FROM item_artist WHERE sort_item_artist IS NOT NULL AND sort_item_artist != '';",
+        "SELECT DISTINCT composer FROM composer WHERE composer IS NOT NULL AND composer != '';",
+        "SELECT DISTINCT sort_composer FROM composer WHERE sort_composer IS NOT NULL AND sort_composer != '';",
+        "SELECT DISTINCT genre FROM genre WHERE genre IS NOT NULL AND genre != '';"
+    };
+    for (int q = 0; q < (int)(sizeof(queries) / sizeof(queries[0])); q++) {
+        CollectSortStringsFromQuery(db, queries[q], &rawList, &rawCount, &rawCap);
+    }
+
+    if (rawCount == 0) {
+        free(rawList);
+        return 1;
+    }
+
+    // 3. Deduplicate by exact string
+    qsort(rawList, (size_t)rawCount, sizeof(char *), CompareRawStrings);
+    int uniqCount = 0;
+    for (int i = 0; i < rawCount; i++) {
+        if (uniqCount == 0 || strcmp(rawList[i], rawList[uniqCount - 1]) != 0) {
+            rawList[uniqCount++] = rawList[i];
+        } else {
+            free(rawList[i]);
+        }
+    }
+
+    // 4. Build sort entries and sort in calibrated Apple Music order (A..Z then '#')
+    SortMapEntry *entries = (SortMapEntry *)malloc(sizeof(SortMapEntry) * uniqCount);
+    if (!entries) {
+        for (int i = 0; i < uniqCount; i++) free(rawList[i]);
+        free(rawList);
+        return 0;
+    }
+    for (int i = 0; i < uniqCount; i++) {
+        char normBuf[1024];
+        BuildNormSortKeyStr(rawList[i], normBuf, sizeof(normBuf));
+        entries[i].name = rawList[i];
+        entries[i].normKey = _strdup(normBuf);
+        entries[i].section = ComputeSectionFromText(rawList[i]);
+    }
+    free(rawList);
+
+    qsort(entries, (size_t)uniqCount, sizeof(SortMapEntry), CompareSortEntries);
+
+    // 5. Rewrite sort_map cleanly
+    pSqlExec(db, "DELETE FROM sort_map;", NULL, NULL, NULL);
+    pSqlExec(db, "INSERT INTO sort_map (name, name_order, name_section, sort_key) VALUES ('', 0, 27, X'');", NULL, NULL, NULL);
+
+    sqlite3_stmt *insSm = NULL;
+    if (pSqlPrepare(db, "INSERT OR REPLACE INTO sort_map (name, name_order, name_section, sort_key) VALUES (?1, ?2, ?3, ?4);", -1, &insSm, NULL) == 0 && insSm) {
+        for (int i = 0; i < uniqCount; i++) {
+            long long rankOrder = ((long long)(i + 1)) << 32;
+            unsigned char blob[512];
+            int blobLen = BuildAppleSortKeyBlob(entries[i].name, entries[i].section, blob, sizeof(blob));
+            pSqlBindText(insSm, 1, entries[i].name, -1, SQLITE_TRANSIENT_CB);
+            pSqlBindInt64(insSm, 2, rankOrder);
+            pSqlBindInt64(insSm, 3, (long long)entries[i].section);
+            pSqlBindBlob(insSm, 4, blob, blobLen, SQLITE_TRANSIENT_CB);
+            pSqlStep(insSm);
+            if (pSqlReset) pSqlReset(insSm);
+        }
+        pSqlFinalize(insSm);
+    }
+
+    for (int i = 0; i < uniqCount; i++) {
+        free(entries[i].name);
+        free(entries[i].normKey);
+    }
+    free(entries);
+
+    // 6. Synchronize all entity order & section columns from sort_map
+    pSqlExec(db,
+        "UPDATE album_artist SET "
+        "    name_order = COALESCE((SELECT name_order FROM sort_map WHERE name = album_artist.album_artist), 0), "
+        "    sort_order = COALESCE((SELECT name_order FROM sort_map WHERE name = COALESCE(NULLIF(album_artist.sort_album_artist, ''), album_artist.album_artist)), 0), "
+        "    sort_order_section = COALESCE((SELECT name_section FROM sort_map WHERE name = COALESCE(NULLIF(album_artist.sort_album_artist, ''), album_artist.album_artist)), 27);",
+        NULL, NULL, NULL);
+
+    pSqlExec(db,
+        "UPDATE item SET "
+        "    title_order = COALESCE((SELECT sm.name_order FROM item_extra e JOIN sort_map sm ON sm.name = COALESCE(NULLIF(e.sort_title, ''), e.title) WHERE e.item_pid = item.item_pid), 0), "
+        "    title_order_section = COALESCE((SELECT sm.name_section FROM item_extra e JOIN sort_map sm ON sm.name = COALESCE(NULLIF(e.sort_title, ''), e.title) WHERE e.item_pid = item.item_pid), 27), "
+        "    album_order = COALESCE((SELECT sm.name_order FROM album a JOIN sort_map sm ON sm.name = COALESCE(NULLIF(a.sort_album, ''), a.album) WHERE a.album_pid = item.album_pid), 0), "
+        "    album_order_section = COALESCE((SELECT sm.name_section FROM album a JOIN sort_map sm ON sm.name = COALESCE(NULLIF(a.sort_album, ''), a.album) WHERE a.album_pid = item.album_pid), 27), "
+        "    album_artist_order = COALESCE((SELECT sm.name_order FROM album_artist aa JOIN sort_map sm ON sm.name = COALESCE(NULLIF(aa.sort_album_artist, ''), aa.album_artist) WHERE aa.album_artist_pid = item.album_artist_pid), 0), "
+        "    album_artist_order_section = COALESCE((SELECT sm.name_section FROM album_artist aa JOIN sort_map sm ON sm.name = COALESCE(NULLIF(aa.sort_album_artist, ''), aa.album_artist) WHERE aa.album_artist_pid = item.album_artist_pid), 27), "
+        "    item_artist_order = COALESCE((SELECT sm.name_order FROM item_artist ia JOIN sort_map sm ON sm.name = COALESCE(NULLIF(ia.sort_item_artist, ''), ia.item_artist) WHERE ia.item_artist_pid = item.item_artist_pid), 0), "
+        "    item_artist_order_section = COALESCE((SELECT sm.name_section FROM item_artist ia JOIN sort_map sm ON sm.name = COALESCE(NULLIF(ia.sort_item_artist, ''), ia.item_artist) WHERE ia.item_artist_pid = item.item_artist_pid), 27), "
+        "    composer_order = COALESCE((SELECT sm.name_order FROM composer c JOIN sort_map sm ON sm.name = COALESCE(NULLIF(c.sort_composer, ''), c.composer) WHERE c.composer_pid = item.composer_pid), 0), "
+        "    composer_order_section = COALESCE((SELECT sm.name_section FROM composer c JOIN sort_map sm ON sm.name = COALESCE(NULLIF(c.sort_composer, ''), c.composer) WHERE c.composer_pid = item.composer_pid), 27), "
+        "    genre_order = COALESCE((SELECT sm.name_order FROM genre g JOIN sort_map sm ON sm.name = g.genre WHERE g.genre_id = item.genre_id), 0), "
+        "    genre_order_section = COALESCE((SELECT sm.name_section FROM genre g JOIN sort_map sm ON sm.name = g.genre WHERE g.genre_id = item.genre_id), 27);",
+        NULL, NULL, NULL);
+
+    pSqlExec(db,
+        "UPDATE item_search SET "
+        "    search_title = COALESCE((SELECT title_order FROM item WHERE item.item_pid = item_search.item_pid), 0), "
+        "    search_album = COALESCE((SELECT album_order FROM item WHERE item.item_pid = item_search.item_pid), 0), "
+        "    search_artist = COALESCE((SELECT item_artist_order FROM item WHERE item.item_pid = item_search.item_pid), 0), "
+        "    search_composer = COALESCE((SELECT composer_order FROM item WHERE item.item_pid = item_search.item_pid), 0), "
+        "    search_album_artist = COALESCE((SELECT album_artist_order FROM item WHERE item.item_pid = item_search.item_pid), 0);",
+        NULL, NULL, NULL);
+
+    return uniqCount;
 }
 
 // Compact Self-Contained SHA-1 for Artwork Caching
@@ -2148,10 +3255,25 @@ void UpdateSelectedArtworkPreview() {
     }
 }
 
+static void EscapeSqlQuotes(const char *in, char *out, int maxLen) {
+    if (!in || !out || maxLen <= 0) return;
+    int o = 0;
+    for (int k = 0; in[k] && o < maxLen - 2; ++k) {
+        if (in[k] == '\'') out[o++] = '\'';
+        out[o++] = in[k];
+    }
+    out[o] = '\0';
+}
+
 // True Direct Sync Engine (Strict iTunes MediaLibrary Spec)
 DWORD WINAPI SyncQueueWorker(LPVOID param) {
+    (void)param;
     if (!g_deviceConnected || !g_currentDeviceId) {
         MessageBoxW(g_hMainWnd, L"Connect your iPhone via USB to continue.", L"iPhone Not Connected", MB_ICONWARNING);
+        return 0;
+    }
+    if (g_isSyncing) {
+        MessageBoxW(g_hMainWnd, L"A transfer or repair operation is currently in progress.", L"Busy", MB_ICONINFORMATION);
         return 0;
     }
 
@@ -2167,17 +3289,11 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         return 0;
     }
 
-    g_isSyncing = 1;
-    EnableWindow(g_hBtnPushAlbum, FALSE);
-    EnableWindow(g_hBtnAddTracks, FALSE);
-    EnableWindow(g_hBtnSyncQueue, FALSE);
+    SetSyncUiLocked(1);
 
     AppleSession sess;
     if (!Apple_StartSession(&sess, g_currentDeviceId, g_currentDeviceUdid)) {
-        g_isSyncing = 0;
-        EnableWindow(g_hBtnPushAlbum, TRUE);
-        EnableWindow(g_hBtnAddTracks, TRUE);
-        EnableWindow(g_hBtnSyncQueue, TRUE);
+        SetSyncUiLocked(0);
         MessageBoxW(g_hMainWnd, L"Failed to connect to device via native AFC.", L"Sync Error", MB_ICONERROR);
         return 0;
     }
@@ -2186,16 +3302,31 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
     Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncWillStart");
     Sleep(300);
 
+    // Pull latest MediaLibrary.sqlitedb (+ WAL/SHM) right before modifying so recent phone plays/edits aren't overwritten
+    char syncWal[MAX_PATH], syncShm[MAX_PATH];
+    snprintf(syncWal, sizeof(syncWal), "%s-wal", g_localDbPath);
+    snprintf(syncShm, sizeof(syncShm), "%s-shm", g_localDbPath);
+    DeleteFileA(syncWal);
+    DeleteFileA(syncShm);
+    if (!DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb", g_localDbPath)) {
+        Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
+        Apple_StopSession(&sess);
+        SetSyncUiLocked(0);
+        MessageBoxW(g_hMainWnd, L"Failed to pull latest MediaLibrary.sqlitedb from iPhone.", L"Sync Error", MB_ICONERROR);
+        return 0;
+    }
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal", syncWal);
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm", syncShm);
+
     sqlite3 *db = NULL;
     if (pSqlOpen(g_localDbPath, &db) != 0 || !db) {
+        Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
         Apple_StopSession(&sess);
-        g_isSyncing = 0;
-        EnableWindow(g_hBtnPushAlbum, TRUE);
-        EnableWindow(g_hBtnAddTracks, TRUE);
-        EnableWindow(g_hBtnSyncQueue, TRUE);
+        SetSyncUiLocked(0);
         return 0;
     }
 
+    pSqlExec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
     pSqlExec(db, "PRAGMA synchronous = OFF;", NULL, NULL, NULL);
     pSqlExec(db, "PRAGMA cache_size = -64000;", NULL, NULL, NULL);
     pSqlExec(db, "PRAGMA temp_store = MEMORY;", NULL, NULL, NULL);
@@ -2235,9 +3366,10 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
     }
     long long baseSyncRev = maxRev;
 
-    long long createdAlbumPids[256]; int numCreatedAlbums = 0;
-    long long createdAlbArtPids[256]; int numCreatedAlbArts = 0;
-    long long createdItemArtPids[256]; int numCreatedItemArts = 0;
+    #define MAX_CREATED_ENTITIES 4096
+    long long *createdAlbumPids = (long long*)calloc(MAX_CREATED_ENTITIES, sizeof(long long)); int numCreatedAlbums = 0;
+    long long *createdAlbArtPids = (long long*)calloc(MAX_CREATED_ENTITIES, sizeof(long long)); int numCreatedAlbArts = 0;
+    long long *createdItemArtPids = (long long*)calloc(MAX_CREATED_ENTITIES, sizeof(long long)); int numCreatedItemArts = 0;
 
     // Fast in-memory caches to eliminate redundant SQLite queries
     #define MAX_CACHED_ITEMS 256
@@ -2275,6 +3407,8 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
     unsigned long long createdFDirs = 0;
 
     int syncedCount = 0;
+    int attemptCount = 0;
+    int errorCount = 0;
     srand((unsigned int)time(NULL));
 
     for (int i = 0; i < g_queueCount; ++i) {
@@ -2282,9 +3416,9 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         if (t->isDuplicate || t->status == STATUS_SYNCED) continue;
 
         t->status = STATUS_SYNCING;
-        syncedCount++;
+        attemptCount++;
 
-        swprintf(g_statusText, 256, L"⚡ Syncing (%d of %d): %ls - %ls", syncedCount, toSyncCount, t->artist, t->title);
+        swprintf(g_statusText, 256, L"⚡ Syncing (%d of %d): %ls - %ls", attemptCount, toSyncCount, t->artist, t->title);
         RECT rcClient;
         GetClientRect(g_hMainWnd, &rcClient);
         RECT rcBottom = {0, rcClient.bottom - 42, rcClient.right, rcClient.bottom};
@@ -2294,6 +3428,58 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
             ListView_SetItemText(g_hListView, i, 1, L"⚡ Syncing...");
         }
 
+        const char *extStr = t->fileExt[0] ? t->fileExt : ".mp3";
+        int actualIsMp4 = t->isMp4;
+        long actualFileSize = t->fileSize;
+        int actualBitRate = 320;
+        if (t->durationMs > 0 && t->fileSize > 0) {
+            long long estKbps = ((long long)t->fileSize * 8LL) / t->durationMs;
+            if (estKbps >= 64 && estKbps <= 1600) actualBitRate = (int)estKbps;
+        }
+
+        wchar_t uploadSrcPath[MAX_PATH];
+        wcsncpy(uploadSrcPath, t->filePath, MAX_PATH - 1);
+        uploadSrcPath[MAX_PATH - 1] = L'\0';
+        wchar_t wTempTx[MAX_PATH] = {0};
+        int didTranscode = 0;
+
+        int txKbps = 0;
+        if (ShouldTranscodeTrack(t, &txKbps)) {
+            swprintf(g_statusText, 256, L"🔄 Transcoding AAC %dk (%d of %d): %ls - %ls", txKbps, attemptCount, toSyncCount, t->artist, t->title);
+            InvalidateRect(g_hMainWnd, &rcBottom, FALSE);
+            UpdateWindow(g_hMainWnd);
+            if (g_activeView == VIEW_TRANSFER_QUEUE) {
+                ListView_SetItemText(g_hListView, i, 1, L"🔄 Transcoding...");
+            }
+            wchar_t tempDirW[MAX_PATH] = {0};
+            GetTempPathW(MAX_PATH, tempDirW);
+            swprintf(wTempTx, MAX_PATH, L"%lsEyeChoons_tx_%lu_%d.m4a", tempDirW, GetCurrentProcessId(), i);
+            if (MFTranscodeToM4A(t->filePath, wTempTx, (UINT32)(txKbps * 1000)) != 0) {
+                WIN32_FILE_ATTRIBUTE_DATA fad;
+                if (GetFileAttributesExW(wTempTx, GetFileExInfoStandard, &fad)) {
+                    unsigned long long sz = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+                    if (sz > 1024 && sz < 0x7FFFFFFFULL) {
+                        wcsncpy(uploadSrcPath, wTempTx, MAX_PATH - 1);
+                        uploadSrcPath[MAX_PATH - 1] = L'\0';
+                        extStr = ".m4a";
+                        actualIsMp4 = 1;
+                        actualFileSize = (long)sz;
+                        actualBitRate = txKbps;
+                        didTranscode = 1;
+                    }
+                }
+            }
+            if (!didTranscode) {
+                DeleteFileW(wTempTx);
+            }
+            swprintf(g_statusText, 256, L"⚡ Syncing (%d of %d): %ls - %ls", attemptCount, toSyncCount, t->artist, t->title);
+            InvalidateRect(g_hMainWnd, &rcBottom, FALSE);
+            UpdateWindow(g_hMainWnd);
+            if (g_activeView == VIEW_TRANSFER_QUEUE) {
+                ListView_SetItemText(g_hListView, i, 1, L"⚡ Syncing...");
+            }
+        }
+
         int fIdx = rand() % 50;
         char randChars[5] = {0};
         for (int k = 0; k < 4; ++k) randChars[k] = 'A' + (rand() % 26);
@@ -2301,42 +3487,63 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         char remoteDir[128];
         snprintf(remoteDir, sizeof(remoteDir), "/iTunes_Control/Music/F%02d", fIdx);
         char remotePath[256];
-        snprintf(remotePath, sizeof(remotePath), "%s/%s.mp3", remoteDir, randChars);
+        snprintf(remotePath, sizeof(remotePath), "%s/%s%s", remoteDir, randChars, extStr);
 
-        // Upload raw audio file with 256 KB buffer and sequential read
+        // Upload audio file (original or transcoded .m4a) with 256 KB buffer and verify full transfer before touching DB
         if (!(createdFDirs & (1ULL << fIdx))) {
             Apple_AfcMakeDir(&sess, remoteDir);
             createdFDirs |= (1ULL << fIdx);
         }
 
-        HANDLE hLocal = CreateFileW(t->filePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        int uploadOk = 0;
+        HANDLE hLocal = CreateFileW(uploadSrcPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
         if (hLocal != INVALID_HANDLE_VALUE) {
             unsigned long long hRemote = 0;
             if (Apple_AfcOpenFile(&sess, remotePath, AFC_MODE_RW, &hRemote) == 0 && hRemote) {
+                uploadOk = 1;
                 if (audioChunk) {
                     DWORD rBytes = 0;
                     while (ReadFile(hLocal, audioChunk, 256 * 1024, &rBytes, NULL) && rBytes > 0) {
-                        Apple_AfcWriteFile(&sess, hRemote, audioChunk, (unsigned long long)rBytes);
+                        if (Apple_AfcWriteFile(&sess, hRemote, audioChunk, (unsigned long long)rBytes) != 0) {
+                            uploadOk = 0;
+                            break;
+                        }
                     }
+                } else {
+                    uploadOk = 0;
                 }
-                Apple_AfcCloseFile(&sess, hRemote);
+                if (Apple_AfcCloseFile(&sess, hRemote) != 0) uploadOk = 0;
+                if (!uploadOk) Apple_AfcRemovePath(&sess, remotePath);
             }
             CloseHandle(hLocal);
         }
+        if (didTranscode) {
+            DeleteFileW(wTempTx);
+        }
+        if (!uploadOk) {
+            t->status = STATUS_ERROR;
+            errorCount++;
+            if (g_activeView == VIEW_TRANSFER_QUEUE) {
+                ListView_SetItemText(g_hListView, i, 1, L"✗ Upload Failed");
+            }
+            continue;
+        }
+        syncedCount++;
 
         char artistUtf8[256] = {0}, titleUtf8[256] = {0}, albumUtf8[256] = {0};
         WideCharToMultiByte(CP_UTF8, 0, t->artist, -1, artistUtf8, sizeof(artistUtf8), NULL, NULL);
         WideCharToMultiByte(CP_UTF8, 0, t->title, -1, titleUtf8, sizeof(titleUtf8), NULL, NULL);
         WideCharToMultiByte(CP_UTF8, 0, t->album, -1, albumUtf8, sizeof(albumUtf8), NULL, NULL);
 
-        // Escape single quotes for SQL safety
-        char escArtist[512] = {0}, escTitle[512] = {0}, escAlbum[512] = {0};
-        int o = 0; for (int k = 0; artistUtf8[k] && o < 500; ++k) { if (artistUtf8[k] == '\'') escArtist[o++] = '\''; escArtist[o++] = artistUtf8[k]; }
-        o = 0; for (int k = 0; titleUtf8[k] && o < 500; ++k) { if (titleUtf8[k] == '\'') escTitle[o++] = '\''; escTitle[o++] = titleUtf8[k]; }
-        o = 0; for (int k = 0; albumUtf8[k] && o < 500; ++k) { if (albumUtf8[k] == '\'') escAlbum[o++] = '\''; escAlbum[o++] = albumUtf8[k]; }
+        // Escape single quotes for SQL safety & compute default sort strings (stripping leading The/An/A)
+        char sortArtistRaw[512] = {0}, sortAlbArtRaw[512] = {0};
+        ComputeDefaultSortText(artistUtf8, sortArtistRaw, sizeof(sortArtistRaw));
 
-        char sortArtist[512] = {0};
-        CapitalizeSort(escArtist, sortArtist, sizeof(sortArtist));
+        char escArtist[512] = {0}, escTitle[512] = {0}, escAlbum[512] = {0}, sortArtist[512] = {0};
+        EscapeSqlQuotes(artistUtf8, escArtist, sizeof(escArtist));
+        EscapeSqlQuotes(titleUtf8, escTitle, sizeof(escTitle));
+        EscapeSqlQuotes(albumUtf8, escAlbum, sizeof(escAlbum));
+        EscapeSqlQuotes(sortArtistRaw, sortArtist, sizeof(sortArtist));
 
         // Resolve Album Artist and Compilation status
         wchar_t albArtW[256] = {0};
@@ -2345,19 +3552,18 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
 
         char albArtUtf8[256] = {0};
         WideCharToMultiByte(CP_UTF8, 0, albArtW, -1, albArtUtf8, sizeof(albArtUtf8), NULL, NULL);
+        ComputeDefaultSortText(albArtUtf8, sortAlbArtRaw, sizeof(sortAlbArtRaw));
 
-        char escAlbArt[512] = {0};
-        o = 0; for (int k = 0; albArtUtf8[k] && o < 500; ++k) { if (albArtUtf8[k] == '\'') escAlbArt[o++] = '\''; escAlbArt[o++] = albArtUtf8[k]; }
-
-        char sortAlbArt[512] = {0};
-        CapitalizeSort(escAlbArt, sortAlbArt, sizeof(sortAlbArt));
+        char escAlbArt[512] = {0}, sortAlbArt[512] = {0};
+        EscapeSqlQuotes(albArtUtf8, escAlbArt, sizeof(escAlbArt));
+        EscapeSqlQuotes(sortAlbArtRaw, sortAlbArt, sizeof(sortAlbArt));
 
         long long newItemPid = ++maxItemPid;
 
         // 1. Item Artist (item_artist - track performer, cached for speed)
         long long currentArtistPid = 0;
         long long artOrder = 0;
-        int artSection = 26;
+        int artSection = ComputeSectionFromText(sortArtistRaw);
 
         for (int a = 0; a < artCacheCount; a++) {
             if (strcmp(artCache[a].name, escArtist) == 0) {
@@ -2369,9 +3575,6 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         }
 
         if (currentArtistPid == 0) {
-            char cA = (char)toupper((unsigned char)sortArtist[0]);
-            if (cA >= 'A' && cA <= 'Z') artSection = cA - 'A';
-
             sqlite3_stmt *sArt = NULL;
             char sqlArtFind[512];
             snprintf(sqlArtFind, sizeof(sqlArtFind), "SELECT item_artist_pid FROM item_artist WHERE item_artist = '%s' LIMIT 1;", escArtist);
@@ -2381,16 +3584,15 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
             }
             if (currentArtistPid == 0) {
                 currentArtistPid = ++maxArtistPid;
-                if (numCreatedItemArts < 256) createdItemArtPids[numCreatedItemArts++] = currentArtistPid;
+                if (createdItemArtPids && numCreatedItemArts < MAX_CREATED_ENTITIES) createdItemArtPids[numCreatedItemArts++] = currentArtistPid;
                 char gkArt[128];
-                EncodeGroupingKey(escArtist, gkArt, sizeof(gkArt));
+                EncodeGroupingKey(artistUtf8, gkArt, sizeof(gkArt));
                 char sqlArtIns[1024];
                 snprintf(sqlArtIns, sizeof(sqlArtIns), 
                     "INSERT OR IGNORE INTO item_artist (item_artist_pid, item_artist, sort_item_artist, representative_item_pid, grouping_key) VALUES (%lld, '%s', '%s', %lld, %s);",
                     currentArtistPid, escArtist, sortArtist, newItemPid, gkArt);
                 pSqlExec(db, sqlArtIns, NULL, NULL, NULL);
             }
-            artOrder = GetSectionOrder(sortArtist[0], currentArtistPid);
 
             if (artCacheCount < MAX_CACHED_ITEMS) {
                 strncpy(artCache[artCacheCount].name, escArtist, 255);
@@ -2405,7 +3607,7 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         // 2. Album Artist (album_artist - unified album performer, cached for speed)
         long long currentAlbArtPid = 0;
         long long albArtOrder = 0;
-        int albArtSection = 26;
+        int albArtSection = ComputeSectionFromText(sortAlbArtRaw);
 
         for (int a = 0; a < albArtCacheCount; a++) {
             if (strcmp(albArtCache[a].name, escAlbArt) == 0) {
@@ -2417,9 +3619,6 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         }
 
         if (currentAlbArtPid == 0) {
-            char cAA = (char)toupper((unsigned char)sortAlbArt[0]);
-            if (cAA >= 'A' && cAA <= 'Z') albArtSection = cAA - 'A';
-
             sqlite3_stmt *sAlbArt = NULL;
             char sqlAlbArtFind[512];
             snprintf(sqlAlbArtFind, sizeof(sqlAlbArtFind), "SELECT album_artist_pid FROM album_artist WHERE album_artist = '%s' LIMIT 1;", escAlbArt);
@@ -2429,18 +3628,15 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
             }
             if (currentAlbArtPid == 0) {
                 currentAlbArtPid = ++maxAlbArtPid;
-                if (numCreatedAlbArts < 256) createdAlbArtPids[numCreatedAlbArts++] = currentAlbArtPid;
+                if (createdAlbArtPids && numCreatedAlbArts < MAX_CREATED_ENTITIES) createdAlbArtPids[numCreatedAlbArts++] = currentAlbArtPid;
                 char gkAlbArt[128];
-                EncodeGroupingKey(escAlbArt, gkAlbArt, sizeof(gkAlbArt));
-                albArtOrder = GetSectionOrder(sortAlbArt[0], currentAlbArtPid);
+                EncodeGroupingKey(albArtUtf8, gkAlbArt, sizeof(gkAlbArt));
                 long long syncIdArt = ((long long)rand() << 32) | rand();
                 char sqlAlbArtIns[1024];
                 snprintf(sqlAlbArtIns, sizeof(sqlAlbArtIns),
-                    "INSERT OR IGNORE INTO album_artist (album_artist_pid, album_artist, sort_album_artist, representative_item_pid, name_order, sort_order, sort_order_section, sync_id, grouping_key) VALUES (%lld, '%s', '%s', %lld, %lld, %lld, %d, %lld, %s);",
-                    currentAlbArtPid, escAlbArt, sortAlbArt, newItemPid, albArtOrder, albArtOrder, albArtSection, syncIdArt, gkAlbArt);
+                    "INSERT OR IGNORE INTO album_artist (album_artist_pid, album_artist, sort_album_artist, representative_item_pid, name_order, sort_order, sort_order_section, sync_id, grouping_key) VALUES (%lld, '%s', '%s', %lld, 0, 0, %d, %lld, %s);",
+                    currentAlbArtPid, escAlbArt, sortAlbArt, newItemPid, albArtSection, syncIdArt, gkAlbArt);
                 pSqlExec(db, sqlAlbArtIns, NULL, NULL, NULL);
-            } else {
-                albArtOrder = GetSectionOrder(sortAlbArt[0], currentAlbArtPid);
             }
 
             if (albArtCacheCount < MAX_CACHED_ITEMS) {
@@ -2456,7 +3652,9 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         // 3. Album (album - single unified row per album, cached for speed)
         long long currentAlbumPid = 0;
         long long albOrder = 0;
-        int albSection = 26;
+        char sortAlbumRaw[512] = {0};
+        ComputeDefaultSortText(albumUtf8, sortAlbumRaw, sizeof(sortAlbumRaw));
+        int albSection = ComputeSectionFromText(sortAlbumRaw);
 
         for (int a = 0; a < albCacheCount; a++) {
             if (strcmp(albCache[a].name, escAlbum) == 0 && (isComp ? 1 : (albCache[a].albArtPid == currentAlbArtPid))) {
@@ -2469,9 +3667,7 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
 
         if (currentAlbumPid == 0) {
             char sortAlbum[512] = {0};
-            CapitalizeSort(escAlbum, sortAlbum, sizeof(sortAlbum));
-            char cAl = (char)toupper((unsigned char)sortAlbum[0]);
-            if (cAl >= 'A' && cAl <= 'Z') albSection = cAl - 'A';
+            EscapeSqlQuotes(sortAlbumRaw, sortAlbum, sizeof(sortAlbum));
 
             sqlite3_stmt *sAlb = NULL;
             char sqlAlbFind[512];
@@ -2486,18 +3682,15 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
             }
             if (currentAlbumPid == 0) {
                 currentAlbumPid = ++maxAlbumPid;
-                if (numCreatedAlbums < 256) createdAlbumPids[numCreatedAlbums++] = currentAlbumPid;
-                albOrder = GetSectionOrder(sortAlbum[0], currentAlbumPid);
+                if (createdAlbumPids && numCreatedAlbums < MAX_CREATED_ENTITIES) createdAlbumPids[numCreatedAlbums++] = currentAlbumPid;
                 char gkAlb[128];
-                EncodeGroupingKey(escAlbum, gkAlb, sizeof(gkAlb));
+                EncodeGroupingKey(albumUtf8, gkAlb, sizeof(gkAlb));
                 long long syncIdAlb = ((long long)rand() << 32) | rand();
                 char sqlAlbIns[1024];
                 snprintf(sqlAlbIns, sizeof(sqlAlbIns), 
                     "INSERT OR IGNORE INTO album (album_pid, album, sort_album, album_artist_pid, representative_item_pid, album_year, album_type, keep_local_status, all_compilations, sync_id, feed_url, grouping_key) VALUES (%lld, '%s', '%s', %lld, %lld, %d, 1, 2, %d, %lld, '', %s);",
                     currentAlbumPid, escAlbum, sortAlbum, currentAlbArtPid, newItemPid, t->yearVal, isComp ? 1 : 0, syncIdAlb, gkAlb);
                 pSqlExec(db, sqlAlbIns, NULL, NULL, NULL);
-            } else {
-                albOrder = GetSectionOrder(sortAlbum[0], currentAlbumPid);
             }
 
             if (albCacheCount < MAX_CACHED_ITEMS) {
@@ -2511,12 +3704,11 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
             }
         }
 
-        char sortTitle[512] = {0};
-        CapitalizeSort(escTitle, sortTitle, sizeof(sortTitle));
-        int titleSection = 26;
-        char cT = (char)toupper((unsigned char)sortTitle[0]);
-        if (cT >= 'A' && cT <= 'Z') titleSection = cT - 'A';
-        long long titleOrder = GetSectionOrder(sortTitle[0], newItemPid);
+        char sortTitleRaw[512] = {0}, sortTitle[512] = {0};
+        ComputeDefaultSortTextForRole(titleUtf8, sortTitleRaw, sizeof(sortTitleRaw), 1);
+        EscapeSqlQuotes(sortTitleRaw, sortTitle, sizeof(sortTitle));
+        int titleSection = ComputeSectionFromText(sortTitleRaw);
+        long long titleOrder = 0;
 
         long nowMacEpoch = (long)(time(NULL) - 978307200);
         int baseLocationId = 3840 + fIdx;
@@ -2530,10 +3722,12 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         long durationMs = t->durationMs > 0 ? t->durationMs : 210000;
         long long durationSamples = (long long)(durationMs * 44.1);
 
-        // 4-10. Consolidated Track Metadata Batch (Atomic single-pass execution)
+        // 4-9. Consolidated Track Metadata Batch (orders & sort_map calibrated in RebuildSortMapAndOrders before COMMIT)
         char locStr[32];
-        snprintf(locStr, sizeof(locStr), "%s.mp3", randChars);
+        snprintf(locStr, sizeof(locStr), "%s%s", randChars, extStr);
         long long syncIdItem = ((long long)rand() << 32) | rand();
+        int locKindId = actualIsMp4 ? 12 : 42;
+        int audioFmt = actualIsMp4 ? 502 : 301;
 
         char sqlTrackBatch[6144];
         snprintf(sqlTrackBatch, sizeof(sqlTrackBatch),
@@ -2553,7 +3747,7 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
             "INSERT INTO item_extra ("
             "item_pid, title, sort_title, disc_count, track_count, total_time_ms, year, location, file_size, location_kind_id, media_kind, date_modified"
             ") VALUES ("
-            "%lld, '%s', '%s', 1, %d, %ld.0, %d, '%s', %ld, 42, 1, %ld"
+            "%lld, '%s', '%s', 1, %d, %ld.0, %d, '%s', %ld, %d, 1, %ld"
             ");"
             // 5b. Update item_state
             "UPDATE item_state SET is_valid_content_type = 1, is_placeholder = 0, cloud_id = 0, sync_id = 0, radio_station_id = 0, keep_local_managed_status_reason = 0, is_library_added = 1, keep_local_enable_state = 1, keep_local_managed_status = 2, has_non_purgeable_asset = 1, media_type = 8, title = '%s', location = '%s' WHERE item_pid = %lld;"
@@ -2562,7 +3756,7 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
             "item_pid, audio_format, bit_rate, codec_type, codec_subtype, duration, gapless_heuristic_info, "
             "gapless_encoding_delay, gapless_encoding_drain, gapless_last_frame_resynch, has_video, sample_rate, start_time_ms, stop_time_ms"
             ") VALUES ("
-            "%lld, 301, 320, 0, 0, %lld, 1, 528, 2287, %lld, 0, 44100.0, 0.0, 0.0"
+            "%lld, %d, %d, 0, 0, %lld, 1, 528, 2287, %lld, 0, 44100.0, 0.0, 0.0"
             ");"
             // 7. Item Store
             "INSERT OR REPLACE INTO item_store (item_pid, sync_id, sync_in_my_library, cloud_status, store_item_id) VALUES (%lld, %lld, 1, 0, 0);"
@@ -2572,31 +3766,19 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
             "INSERT OR IGNORE INTO item_video (item_pid) VALUES (%lld);"
             "INSERT OR IGNORE INTO chapter (item_pid, chapter_data) VALUES (%lld, NULL);"
             "INSERT OR IGNORE INTO lyrics (item_pid, checksum, lyrics) VALUES (%lld, 0, '');"
-            "INSERT OR IGNORE INTO item_stats (item_pid, user_rating, play_count_user, play_count_recent, has_been_played, date_accessed) VALUES (%lld, 0, 0, 0, 0, %ld.0);"
-            // 10. Sort Map
-            "INSERT OR IGNORE INTO sort_map (name, name_order, name_section) VALUES ('%s', %lld, %d);"
-            "INSERT OR IGNORE INTO sort_map (name, name_order, name_section) VALUES ('%s', %lld, %d);"
-            "INSERT OR IGNORE INTO sort_map (name, name_order, name_section) VALUES ('%s', %lld, %d);"
-            "INSERT OR IGNORE INTO sort_map (name, name_order, name_section) VALUES ('%s', %lld, %d);"
-            "INSERT OR IGNORE INTO sort_map (name, name_order, name_section) VALUES ('%s', %lld, %d);",
+            "INSERT OR IGNORE INTO item_stats (item_pid, user_rating, play_count_user, play_count_recent, has_been_played, date_accessed) VALUES (%lld, 0, 0, 0, 0, %ld.0);",
             newItemPid, currentArtistPid, artOrder, artSection,
             currentAlbumPid, albOrder, albSection, currentAlbArtPid, albArtOrder, albArtSection,
             titleOrder, titleSection, t->discNum > 0 ? t->discNum : 1, t->trackNum > 0 ? t->trackNum : 1, t->trackNum > 0 ? t->trackNum : 1, baseLocationId,
             nowMacEpoch, nowMacEpoch,
-            newItemPid, escTitle, escTitle, t->trackCountVal > 0 ? t->trackCountVal : 1,
+            newItemPid, escTitle, sortTitle, t->trackCountVal > 0 ? t->trackCountVal : 1,
             durationMs, t->yearVal > 0 ? t->yearVal : 2024,
-            locStr, t->fileSize, nowMacEpoch,
+            locStr, actualFileSize, locKindId, nowMacEpoch,
             escTitle, locStr, newItemPid,
-            newItemPid, durationSamples, durationSamples > 1000000 ? durationSamples - 1000000 : 0,
+            newItemPid, audioFmt, actualBitRate, durationSamples, durationSamples > 1000000 ? durationSamples - 1000000 : 0,
             newItemPid, syncIdItem,
             newItemPid, titleOrder, albOrder, artOrder, albArtOrder,
-            newItemPid, newItemPid, newItemPid, newItemPid, nowMacEpoch,
-            escTitle, titleOrder, titleSection,
-            escAlbum, albOrder, albSection,
-            escArtist, artOrder, artSection,
-            sortArtist, artOrder, artSection,
-            escAlbArt, albArtOrder, albArtSection);
-        pSqlExec(db, sqlTrackBatch, NULL, NULL, NULL);
+            newItemPid, newItemPid, newItemPid, newItemPid, nowMacEpoch);
         pSqlExec(db, sqlTrackBatch, NULL, NULL, NULL);
 
         // 11. Artwork extraction & upload (Apple spec - Optimized: Once per album!)
@@ -2638,109 +3820,67 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
                 newItemPid, cachedTok);
             pSqlExec(db, sqlArtLink, NULL, NULL, NULL);
         } else {
-            // Full path: First track of this album with artwork - extract and upload once
-            HANDLE hArtCheck = CreateFileW(t->filePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-            if (hArtCheck != INVALID_HANDLE_VALUE) {
-                DWORD dwArtSize = GetFileSize(hArtCheck, NULL);
-                if (dwArtSize > 1024 && dwArtSize < 50 * 1024 * 1024) {
-                    DWORD toRead = dwArtSize > 4 * 1024 * 1024 ? 4 * 1024 * 1024 : dwArtSize;
-                    unsigned char *hdrBuf = (unsigned char*)malloc(toRead);
-                    DWORD dwReadArt = 0;
-                    if (hdrBuf && ReadFile(hArtCheck, hdrBuf, toRead, &dwReadArt, NULL)) {
-                        for (DWORD bi = 0; bi + 30 < dwReadArt; bi++) {
-                            if (memcmp(hdrBuf + bi, "APIC", 4) == 0) {
-                                // Determine APIC frame size (syncsafe vs big-endian)
-                                DWORD frameSzSyncsafe = ((DWORD)hdrBuf[bi+4] << 21) | ((DWORD)hdrBuf[bi+5] << 14) | ((DWORD)hdrBuf[bi+6] << 7) | (DWORD)hdrBuf[bi+7];
-                                DWORD frameSzBe = ((DWORD)hdrBuf[bi+4] << 24) | ((DWORD)hdrBuf[bi+5] << 16) | ((DWORD)hdrBuf[bi+6] << 8) | (DWORD)hdrBuf[bi+7];
-                                DWORD frameSz = (frameSzSyncsafe > 0 && bi + 10 + frameSzSyncsafe <= dwReadArt) ? frameSzSyncsafe : frameSzBe;
-                                if (bi + 10 + frameSz > dwReadArt) frameSz = dwReadArt - (bi + 10);
+            // Full path: First track of this album with artwork - extract (MP3 APIC or M4A covr) and upload once
+            unsigned char *artBuf = NULL;
+            DWORD artLen = 0;
+            if (ExtractTrackArtwork(t->filePath, &artBuf, &artLen) && artBuf && artLen > 0) {
+                char artTok[32];
+                snprintf(artTok, sizeof(artTok), "%lld", ++maxArtTokVal);
 
-                                DWORD soi = 0;
-                                for (DWORD si = bi + 10; si + 1 < bi + 10 + frameSz; si++) {
-                                    if (hdrBuf[si] == 0xFF && hdrBuf[si+1] == 0xD8) {
-                                        soi = si;
-                                        break;
-                                    }
-                                }
-                                if (soi > 0) {
-                                    DWORD eoi = 0;
-                                    for (DWORD ei = bi + 10 + frameSz - 2; ei >= soi + 2; ei--) {
-                                        if (hdrBuf[ei] == 0xFF && hdrBuf[ei+1] == 0xD9) {
-                                            eoi = ei + 2;
-                                            break;
-                                        }
-                                    }
-                                    if (eoi > soi) {
-                                        DWORD jpgLen = eoi - soi;
+                char sha1TokHex[41] = {0};
+                calc_sha1((const unsigned char*)artTok, strlen(artTok), sha1TokHex);
 
-                                        // Generate unique incremental token string
-                                        char artTok[32];
-                                        snprintf(artTok, sizeof(artTok), "%lld", ++maxArtTokVal);
+                char dir1[128], dir2[128], remArt[256];
+                snprintf(dir1, sizeof(dir1), "/iTunes_Control/iTunes/Artwork/Originals");
+                snprintf(dir2, sizeof(dir2), "/iTunes_Control/iTunes/Artwork/Originals/%.2s", sha1TokHex);
+                snprintf(remArt, sizeof(remArt), "%s/%s", dir2, sha1TokHex + 2);
 
-                                        // Compute SHA-1 of the token string (CRITICAL: Apple MediaLibrary hashes token, not image bytes!)
-                                        char sha1TokHex[41] = {0};
-                                        calc_sha1((const unsigned char*)artTok, strlen(artTok), sha1TokHex);
+                Apple_AfcMakeDir(&sess, dir1);
+                Apple_AfcMakeDir(&sess, dir2);
 
-                                        char dir1[128], dir2[128], remArt[256];
-                                        snprintf(dir1, sizeof(dir1), "/iTunes_Control/iTunes/Artwork/Originals");
-                                        snprintf(dir2, sizeof(dir2), "/iTunes_Control/iTunes/Artwork/Originals/%.2s", sha1TokHex);
-                                        snprintf(remArt, sizeof(remArt), "%s/%s", dir2, sha1TokHex + 2);
-
-                                        Apple_AfcMakeDir(&sess, dir1);
-                                        Apple_AfcMakeDir(&sess, dir2);
-
-                                        unsigned long long hRemoteArt = 0;
-                                        if (Apple_AfcOpenFile(&sess, remArt, AFC_MODE_RW, &hRemoteArt) == 0 && hRemoteArt) {
-                                            Apple_AfcWriteFile(&sess, hRemoteArt, hdrBuf + soi, (unsigned long long)jpgLen);
-                                            Apple_AfcCloseFile(&sess, hRemoteArt);
-                                        }
-
-                                        char cacheDir[MAX_PATH];
-                                        GetArtworkCacheDir(cacheDir, sizeof(cacheDir));
-                                        char localCachePath[MAX_PATH];
-                                        snprintf(localCachePath, sizeof(localCachePath), "%s\\%s.jpg", cacheDir, artTok);
-                                        FILE *fLocalArt = fopen(localCachePath, "wb");
-                                        if (fLocalArt) {
-                                            fwrite(hdrBuf + soi, 1, jpgLen, fLocalArt);
-                                            fclose(fLocalArt);
-                                        }
-
-                                        // Pre-render and upload all Apple Music resolution thumbnail caches (100% in-memory)
-                                        GenerateAndUploadThumbnails(&sess, hdrBuf + soi, (size_t)jpgLen, sha1TokHex);
-
-                                        char relPath[128];
-                                        snprintf(relPath, sizeof(relPath), "%.2s/%s", sha1TokHex, sha1TokHex + 2);
-
-                                        char sqlArtIns[3072];
-                                        snprintf(sqlArtIns, sizeof(sqlArtIns),
-                                            "INSERT OR REPLACE INTO artwork (artwork_token, artwork_source_type, relative_path, artwork_type, interest_data, artwork_variant_type) "
-                                            "VALUES ('%s', 300, '%s', 6, CAST('{\"ColorAnalysis\":{\"1\":{\"primaryTextColorLight\":\"YES\",\"secondaryTextColorLight\":\"YES\",\"secondaryTextColor\":\"#C8B8A8\",\"tertiaryTextColorLight\":\"NO\",\"primaryTextColor\":\"#E8E0D8\",\"tertiaryTextColor\":\"#A09080\",\"backgroundColorLight\":\"NO\",\"backgroundColor\":\"#1A1618\"}}}' AS BLOB), 0);"
-                                            "INSERT OR REPLACE INTO artwork_token (entity_pid, entity_type, artwork_token, artwork_type, artwork_source_type, artwork_variant_type, background_color, primary_text_color, secondary_text_color, tertiary_text_color, quaternary_text_color, gradient_text_color, gradient_color, gradient_size_start, gradient_size_end) VALUES (%lld, 4, '%s', 6, 300, 0, '', '', '', '', '', '', '', -1.0, -1.0);"
-                                            "INSERT OR REPLACE INTO best_artwork_token (entity_pid, entity_type, artwork_type, available_artwork_token, fetchable_artwork_token, fetchable_artwork_source_type, artwork_variant_type) VALUES (%lld, 4, 6, '%s', '', 0, 0);"
-                                            "INSERT OR REPLACE INTO artwork_token (entity_pid, entity_type, artwork_token, artwork_type, artwork_source_type, artwork_variant_type, background_color, primary_text_color, secondary_text_color, tertiary_text_color, quaternary_text_color, gradient_text_color, gradient_color, gradient_size_start, gradient_size_end) VALUES (%lld, 0, '%s', 1, 300, 0, '', '', '', '', '', '', '', -1.0, -1.0);"
-                                            "INSERT OR REPLACE INTO best_artwork_token (entity_pid, entity_type, artwork_type, available_artwork_token, fetchable_artwork_token, fetchable_artwork_source_type, artwork_variant_type) VALUES (%lld, 0, 1, '%s', '', 0, 0);",
-                                            artTok, relPath,
-                                            currentAlbumPid, artTok,
-                                            currentAlbumPid, artTok,
-                                            newItemPid, artTok,
-                                            newItemPid, artTok);
-                                        pSqlExec(db, sqlArtIns, NULL, NULL, NULL);
-
-                                        if (artAlbumCount < MAX_CACHED_ITEMS) {
-                                            artAlbumPids[artAlbumCount] = currentAlbumPid;
-                                            strncpy(artTokens[artAlbumCount], artTok, 31);
-                                            artTokens[artAlbumCount][31] = '\0';
-                                            artAlbumCount++;
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        free(hdrBuf);
-                    }
+                unsigned long long hRemoteArt = 0;
+                if (Apple_AfcOpenFile(&sess, remArt, AFC_MODE_RW, &hRemoteArt) == 0 && hRemoteArt) {
+                    Apple_AfcWriteFile(&sess, hRemoteArt, artBuf, (unsigned long long)artLen);
+                    Apple_AfcCloseFile(&sess, hRemoteArt);
                 }
-                CloseHandle(hArtCheck);
+
+                char cacheDir[MAX_PATH];
+                GetArtworkCacheDir(cacheDir, sizeof(cacheDir));
+                char localCachePath[MAX_PATH];
+                snprintf(localCachePath, sizeof(localCachePath), "%s\\%s.jpg", cacheDir, artTok);
+                FILE *fLocalArt = fopen(localCachePath, "wb");
+                if (fLocalArt) {
+                    fwrite(artBuf, 1, artLen, fLocalArt);
+                    fclose(fLocalArt);
+                }
+
+                GenerateAndUploadThumbnails(&sess, artBuf, (size_t)artLen, sha1TokHex);
+
+                char relPath[128];
+                snprintf(relPath, sizeof(relPath), "%.2s/%s", sha1TokHex, sha1TokHex + 2);
+
+                char sqlArtIns[3072];
+                snprintf(sqlArtIns, sizeof(sqlArtIns),
+                    "INSERT OR REPLACE INTO artwork (artwork_token, artwork_source_type, relative_path, artwork_type, interest_data, artwork_variant_type) "
+                    "VALUES ('%s', 300, '%s', 6, CAST('{\"ColorAnalysis\":{\"1\":{\"primaryTextColorLight\":\"YES\",\"secondaryTextColorLight\":\"YES\",\"secondaryTextColor\":\"#C8B8A8\",\"tertiaryTextColorLight\":\"NO\",\"primaryTextColor\":\"#E8E0D8\",\"tertiaryTextColor\":\"#A09080\",\"backgroundColorLight\":\"NO\",\"backgroundColor\":\"#1A1618\"}}}' AS BLOB), 0);"
+                    "INSERT OR REPLACE INTO artwork_token (entity_pid, entity_type, artwork_token, artwork_type, artwork_source_type, artwork_variant_type, background_color, primary_text_color, secondary_text_color, tertiary_text_color, quaternary_text_color, gradient_text_color, gradient_color, gradient_size_start, gradient_size_end) VALUES (%lld, 4, '%s', 6, 300, 0, '', '', '', '', '', '', '', -1.0, -1.0);"
+                    "INSERT OR REPLACE INTO best_artwork_token (entity_pid, entity_type, artwork_type, available_artwork_token, fetchable_artwork_token, fetchable_artwork_source_type, artwork_variant_type) VALUES (%lld, 4, 6, '%s', '', 0, 0);"
+                    "INSERT OR REPLACE INTO artwork_token (entity_pid, entity_type, artwork_token, artwork_type, artwork_source_type, artwork_variant_type, background_color, primary_text_color, secondary_text_color, tertiary_text_color, quaternary_text_color, gradient_text_color, gradient_color, gradient_size_start, gradient_size_end) VALUES (%lld, 0, '%s', 1, 300, 0, '', '', '', '', '', '', '', -1.0, -1.0);"
+                    "INSERT OR REPLACE INTO best_artwork_token (entity_pid, entity_type, artwork_type, available_artwork_token, fetchable_artwork_token, fetchable_artwork_source_type, artwork_variant_type) VALUES (%lld, 0, 1, '%s', '', 0, 0);",
+                    artTok, relPath,
+                    currentAlbumPid, artTok,
+                    currentAlbumPid, artTok,
+                    newItemPid, artTok,
+                    newItemPid, artTok);
+                pSqlExec(db, sqlArtIns, NULL, NULL, NULL);
+
+                if (artAlbumCount < MAX_CACHED_ITEMS) {
+                    artAlbumPids[artAlbumCount] = currentAlbumPid;
+                    strncpy(artTokens[artAlbumCount], artTok, 31);
+                    artTokens[artAlbumCount][31] = '\0';
+                    artAlbumCount++;
+                }
+                free(artBuf);
             }
         }
 
@@ -2788,6 +3928,13 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         pSqlExec(db, sqlRevIArt, NULL, NULL, NULL);
     }
 
+    free(createdAlbumPids);
+    free(createdAlbArtPids);
+    free(createdItemArtPids);
+
+    // Rebuild sort_map & calibrated alphabetical orders across entire library
+    RebuildSortMapAndOrders(db);
+
     // Update _MLDatabaseProperties sync timestamp and revision
     // Notice: MLSyncClientLastSyncedRevision is anchored to baseSyncRev so medialibraryd processes all new revisions (> baseSyncRev)
     long nowMacEpoch = (long)(time(NULL) - 978307200);
@@ -2806,37 +3953,18 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
     pSqlClose(db);
 
     // Push updated MediaLibrary.sqlitedb back to iPhone over AFC
-    unsigned long long hRemoteDb = 0;
-    if (Apple_AfcOpenFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb", AFC_MODE_RW, &hRemoteDb) == 0 && hRemoteDb) {
-        FILE *fUp = fopen(g_localDbPath, "rb");
-        if (fUp) {
-            char *upBuf = (char*)malloc(262144);
-            if (upBuf) {
-                size_t bytes = 0;
-                while ((bytes = fread(upBuf, 1, 262144, fUp)) > 0) {
-                    Apple_AfcWriteFile(&sess, hRemoteDb, upBuf, (unsigned long long)bytes);
-                }
-                free(upBuf);
-            }
-            fclose(fUp);
-        }
-        Apple_AfcCloseFile(&sess, hRemoteDb);
+    int dbUpOk = UploadAfcFile(&sess, g_localDbPath, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
+    if (dbUpOk) {
+        Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal");
+        Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm");
     }
-
-    // Clean up WAL and SHM files on iPhone
-    Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal");
-    Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm");
 
     // Notify iOS that sync finished -> instantly reloads MediaLibrary without reboot!
     Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
     Sleep(200);
 
     Apple_StopSession(&sess);
-
-    g_isSyncing = 0;
-    EnableWindow(g_hBtnPushAlbum, TRUE);
-    EnableWindow(g_hBtnAddTracks, TRUE);
-    EnableWindow(g_hBtnSyncQueue, TRUE);
+    SetSyncUiLocked(0);
 
     // Refresh in-memory list and UI view
     LoadLocalCachedLibrary();
@@ -2855,12 +3983,21 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
     // Automatically switch to Library View so user sees the new album
     SendMessageW(g_hSidebar, TVM_SELECTITEM, TVGN_CARET, (LPARAM)g_hItemLibrary);
 
-    swprintf(g_statusText, 256, L"Sync complete. %d track%ls added.", syncedCount, syncedCount == 1 ? L"" : L"s");
+    if (!dbUpOk) {
+        swprintf(g_statusText, 256, L"Sync error: Failed to upload MediaLibrary.sqlitedb.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        MessageBoxW(g_hMainWnd, L"Failed to upload updated MediaLibrary.sqlitedb to iPhone.", L"Sync Error", MB_ICONERROR);
+        return 0;
+    }
+
+    swprintf(g_statusText, 256, L"Sync complete. %d added%ls.", syncedCount, errorCount > 0 ? L" (some failed)" : L"");
     InvalidateRect(g_hMainWnd, NULL, FALSE);
 
     wchar_t doneMsg[256];
-    swprintf(doneMsg, 256, L"Sync complete.\n%d track%ls added to library.", syncedCount, syncedCount == 1 ? L"" : L"s");
-    MessageBoxW(g_hMainWnd, doneMsg, L"Sync Complete", MB_ICONINFORMATION);
+    swprintf(doneMsg, 256, L"Sync complete.\n%d track%ls added to library%ls",
+             syncedCount, syncedCount == 1 ? L"" : L"s",
+             errorCount > 0 ? L"\n(Warning: one or more tracks failed to upload.)" : L".");
+    MessageBoxW(g_hMainWnd, doneMsg, L"Sync Complete", errorCount > 0 ? MB_ICONWARNING : MB_ICONINFORMATION);
     return 0;
 }
 
@@ -2926,21 +4063,255 @@ static int UploadAfcFile(AppleSession *pSess, const char *localPath, const char 
     }
     free(buf);
     fclose(fp);
-    Apple_AfcCloseFile(pSess, h);
+    if (Apple_AfcCloseFile(pSess, h) != 0) ok = 0;
     return ok;
+}
+
+static int g_libSortCol = 0;
+static int g_libSortAsc = 1;
+
+static int CompareDeviceTracks(const void *pa, const void *pb) {
+    const DeviceTrack *a = (const DeviceTrack *)pa;
+    const DeviceTrack *b = (const DeviceTrack *)pb;
+    int cmp = 0;
+    switch (g_libSortCol) {
+    case 1:
+        cmp = _stricmp(a->title, b->title);
+        break;
+    case 2:
+        cmp = _stricmp(a->artist, b->artist);
+        if (cmp == 0) cmp = _stricmp(a->album, b->album);
+        if (cmp == 0) cmp = (a->trackNum - b->trackNum);
+        break;
+    case 3:
+        cmp = _stricmp(a->album, b->album);
+        if (cmp == 0) cmp = (a->trackNum - b->trackNum);
+        if (cmp == 0) cmp = _stricmp(a->title, b->title);
+        break;
+    case 4:
+        cmp = (a->durationMs < b->durationMs) ? -1 : ((a->durationMs > b->durationMs) ? 1 : 0);
+        break;
+    case 5:
+        cmp = (a->fileSize < b->fileSize) ? -1 : ((a->fileSize > b->fileSize) ? 1 : 0);
+        break;
+    case 6:
+        cmp = _stricmp(a->location, b->location);
+        break;
+    default:
+        cmp = (a->item_pid < b->item_pid) ? -1 : ((a->item_pid > b->item_pid) ? 1 : 0);
+        break;
+    }
+    if (cmp == 0) cmp = (a->item_pid < b->item_pid) ? -1 : ((a->item_pid > b->item_pid) ? 1 : 0);
+    return g_libSortAsc ? cmp : -cmp;
+}
+
+typedef struct {
+    long long *pids;
+    char (*paths)[256];
+    int count;
+} DeleteDeviceJob;
+
+DWORD WINAPI DeleteDeviceTracksWorker(LPVOID param) {
+    DeleteDeviceJob *job = (DeleteDeviceJob *)param;
+    if (!job) return 0;
+
+    if (!g_deviceConnected || !g_currentDeviceId || g_isSyncing) {
+        free(job->pids);
+        free(job->paths);
+        free(job);
+        return 0;
+    }
+
+    SetSyncUiLocked(1);
+    swprintf(g_statusText, 256, L"Deleting %d track%ls from iPhone...", job->count, job->count == 1 ? L"" : L"s");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    AppleSession sess;
+    if (!Apple_StartSession(&sess, g_currentDeviceId, g_currentDeviceUdid)) {
+        SetSyncUiLocked(0);
+        free(job->pids);
+        free(job->paths);
+        free(job);
+        MessageBoxW(g_hMainWnd, L"Failed to connect to iPhone via native AFC.", L"Delete Error", MB_ICONERROR);
+        return 0;
+    }
+
+    Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncWillStart");
+    Sleep(250);
+
+    char delWal[MAX_PATH], delShm[MAX_PATH];
+    snprintf(delWal, sizeof(delWal), "%s-wal", g_localDbPath);
+    snprintf(delShm, sizeof(delShm), "%s-shm", g_localDbPath);
+    DeleteFileA(delWal);
+    DeleteFileA(delShm);
+
+    if (!DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb", g_localDbPath)) {
+        Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
+        Apple_StopSession(&sess);
+        SetSyncUiLocked(0);
+        free(job->pids);
+        free(job->paths);
+        free(job);
+        MessageBoxW(g_hMainWnd, L"Failed to download MediaLibrary.sqlitedb.", L"Delete Error", MB_ICONERROR);
+        return 0;
+    }
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal", delWal);
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm", delShm);
+
+    sqlite3 *db = NULL;
+    if (pSqlOpen(g_localDbPath, &db) != 0 || !db) {
+        Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
+        Apple_StopSession(&sess);
+        SetSyncUiLocked(0);
+        free(job->pids);
+        free(job->paths);
+        free(job);
+        return 0;
+    }
+
+    pSqlExec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+    pSqlExec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
+
+    long long maxRev = 0;
+    sqlite3_stmt *sRev = NULL;
+    if (pSqlPrepare(db, "SELECT COALESCE(MAX(revision), 0) FROM entity_revision;", -1, &sRev, NULL) == 0 && sRev) {
+        if (pSqlStep(sRev) == 100) maxRev = pSqlColInt64(sRev, 0);
+        pSqlFinalize(sRev);
+    }
+
+    int deletedCount = 0;
+    for (int i = 0; i < job->count; i++) {
+        if (job->paths[i][0]) {
+            Apple_AfcRemovePath(&sess, job->paths[i]);
+        }
+        char sqlDel[1024];
+        snprintf(sqlDel, sizeof(sqlDel),
+            "DELETE FROM item_extra WHERE item_pid = %lld;"
+            "DELETE FROM item_state WHERE item_pid = %lld;"
+            "DELETE FROM item_playback WHERE item_pid = %lld;"
+            "DELETE FROM item_stats WHERE item_pid = %lld;"
+            "DELETE FROM item_store WHERE item_pid = %lld;"
+            "DELETE FROM item_search WHERE item_pid = %lld;"
+            "DELETE FROM item_video WHERE item_pid = %lld;"
+            "DELETE FROM chapter WHERE item_pid = %lld;"
+            "DELETE FROM lyrics WHERE item_pid = %lld;"
+            "DELETE FROM container_item WHERE item_pid = %lld;"
+            "DELETE FROM artwork_token WHERE entity_type = 0 AND entity_pid = %lld;"
+            "DELETE FROM best_artwork_token WHERE entity_type = 0 AND entity_pid = %lld;"
+            "DELETE FROM item WHERE item_pid = %lld;"
+            "INSERT OR REPLACE INTO entity_revision (revision, entity_pid, class, deleted, revision_type) VALUES (%lld, %lld, 0, 1, 0);",
+            job->pids[i], job->pids[i], job->pids[i], job->pids[i],
+            job->pids[i], job->pids[i], job->pids[i], job->pids[i],
+            job->pids[i], job->pids[i], job->pids[i], job->pids[i],
+            job->pids[i], ++maxRev, job->pids[i]);
+        if (pSqlExec(db, sqlDel, NULL, NULL, NULL) == 0) deletedCount++;
+    }
+
+    // Prune empty albums, orphaned artists, and invalid representative items
+    pSqlExec(db,
+        "DELETE FROM artwork_token WHERE entity_type = 4 AND entity_pid NOT IN (SELECT DISTINCT album_pid FROM item WHERE album_pid > 0);"
+        "DELETE FROM best_artwork_token WHERE entity_type = 4 AND entity_pid NOT IN (SELECT DISTINCT album_pid FROM item WHERE album_pid > 0);"
+        "DELETE FROM album WHERE album_pid NOT IN (SELECT DISTINCT album_pid FROM item WHERE album_pid > 0);"
+        "DELETE FROM album_artist WHERE album_artist_pid NOT IN (SELECT DISTINCT album_artist_pid FROM item WHERE album_artist_pid > 0 UNION SELECT DISTINCT album_artist_pid FROM album WHERE album_artist_pid > 0);"
+        "DELETE FROM item_artist WHERE item_artist_pid NOT IN (SELECT DISTINCT item_artist_pid FROM item WHERE item_artist_pid > 0);"
+        "UPDATE album SET representative_item_pid = (SELECT item_pid FROM item WHERE item.album_pid = album.album_pid LIMIT 1) WHERE representative_item_pid NOT IN (SELECT item_pid FROM item);",
+        NULL, NULL, NULL);
+
+    RebuildSortMapAndOrders(db);
+
+    long nowMac = (long)(time(NULL) - 978307200);
+    char sqlProp[256];
+    snprintf(sqlProp, sizeof(sqlProp), "UPDATE _MLDatabaseProperties SET value = '%ld.0' WHERE key = 'MPDateLastSynced';", nowMac);
+    pSqlExec(db, sqlProp, NULL, NULL, NULL);
+
+    pSqlExec(db, "COMMIT;", NULL, NULL, NULL);
+    pSqlExec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+    pSqlExec(db, "PRAGMA journal_mode=DELETE;", NULL, NULL, NULL);
+    pSqlClose(db);
+
+    int upOk = UploadAfcFile(&sess, g_localDbPath, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
+    if (upOk) {
+        Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal");
+        Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm");
+    }
+    Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
+    Sleep(200);
+    Apple_StopSession(&sess);
+
+    free(job->pids);
+    free(job->paths);
+    free(job);
+
+    SetSyncUiLocked(0);
+    LoadLocalCachedLibrary();
+    if (g_libSortCol != 0 || !g_libSortAsc) {
+        qsort(g_deviceTracks, (size_t)g_deviceTrackCount, sizeof(DeviceTrack), CompareDeviceTracks);
+    }
+    PopulateListView();
+
+    wchar_t libTitle[64];
+    swprintf(libTitle, 64, L"🎵 Library (%d)", g_deviceTrackCount);
+    TVITEMW tvi;
+    memset(&tvi, 0, sizeof(tvi));
+    tvi.hItem = g_hItemLibrary;
+    tvi.mask = TVIF_TEXT;
+    tvi.pszText = libTitle;
+    SendMessageW(g_hSidebar, TVM_SETITEMW, 0, (LPARAM)&tvi);
+
+    swprintf(g_statusText, 256, L"%ls %d track%ls deleted.", upOk ? L"Complete:" : L"Error:", deletedCount, deletedCount == 1 ? L"" : L"s");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+    return 0;
+}
+
+void OnDeleteDeviceTracksClicked() {
+    if (g_activeView != VIEW_DEVICE_LIBRARY || !g_deviceConnected || !g_currentDeviceId) return;
+    if (g_isSyncing) {
+        MessageBoxW(g_hMainWnd, L"A transfer or repair operation is currently in progress.", L"Busy", MB_ICONINFORMATION);
+        return;
+    }
+
+    int selCount = ListView_GetSelectedCount(g_hListView);
+    if (selCount <= 0) return;
+
+    wchar_t confirm[512];
+    swprintf(confirm, 512,
+        L"Permanently delete %d selected track%ls from your iPhone?\n\n"
+        L"The audio files will be removed from iPhone storage and MediaLibrary will be updated.",
+        selCount, selCount == 1 ? L"" : L"s");
+    if (MessageBoxW(g_hMainWnd, confirm, L"Delete from iPhone", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+
+    DeleteDeviceJob *job = (DeleteDeviceJob *)malloc(sizeof(DeleteDeviceJob));
+    if (!job) return;
+    job->pids = (long long *)malloc(sizeof(long long) * selCount);
+    job->paths = (char (*)[256])calloc((size_t)selCount, 256);
+    job->count = 0;
+    if (!job->pids || !job->paths) {
+        free(job->pids); free(job->paths); free(job);
+        return;
+    }
+
+    int idx = -1;
+    while ((idx = ListView_GetNextItem(g_hListView, idx, LVNI_SELECTED)) != -1 && job->count < selCount) {
+        int origIdx = (int)LvGetParam(g_hListView, idx);
+        if (origIdx < 0 || origIdx >= g_deviceTrackCount) continue;
+        DeviceTrack *dt = &g_deviceTracks[origIdx];
+        job->pids[job->count] = dt->item_pid;
+        if (dt->location[0]) {
+            snprintf(job->paths[job->count], 256, "/%s/%s", dt->remoteDir, dt->location);
+        }
+        job->count++;
+    }
+    if (job->count == 0) {
+        free(job->pids); free(job->paths); free(job);
+        return;
+    }
+    CreateThread(NULL, 0, DeleteDeviceTracksWorker, job, 0, NULL);
 }
 
 DWORD WINAPI RepairLibraryWorker(LPVOID param) {
     (void)param;
     if (g_isSyncing) return 0;
-    g_isSyncing = 1;
-
-    EnableWindow(g_hBtnPushAlbum, FALSE);
-    EnableWindow(g_hBtnAddTracks, FALSE);
-    EnableWindow(g_hBtnExport, FALSE);
-    EnableWindow(g_hBtnRefresh, FALSE);
-    if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, FALSE);
-    EnableWindow(g_hBtnSyncQueue, FALSE);
+    SetSyncUiLocked(1);
 
     swprintf(g_statusText, 256, L"Connecting to iPhone for library repair...");
     InvalidateRect(g_hMainWnd, NULL, FALSE);
@@ -2950,13 +4321,7 @@ DWORD WINAPI RepairLibraryWorker(LPVOID param) {
         swprintf(g_statusText, 256, L"Repair failed: Could not connect to device.");
         InvalidateRect(g_hMainWnd, NULL, FALSE);
         MessageBoxW(g_hMainWnd, L"Failed to connect to iPhone.\nPlease ensure device is connected and unlocked.", L"Repair Error", MB_ICONERROR);
-        g_isSyncing = 0;
-        EnableWindow(g_hBtnPushAlbum, TRUE);
-        EnableWindow(g_hBtnAddTracks, TRUE);
-        EnableWindow(g_hBtnExport, TRUE);
-        EnableWindow(g_hBtnRefresh, TRUE);
-        if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, TRUE);
-        EnableWindow(g_hBtnSyncQueue, TRUE);
+        SetSyncUiLocked(0);
         return 0;
     }
 
@@ -2978,13 +4343,7 @@ DWORD WINAPI RepairLibraryWorker(LPVOID param) {
         swprintf(g_statusText, 256, L"Repair failed: Could not read MediaLibrary.sqlitedb from iPhone.");
         InvalidateRect(g_hMainWnd, NULL, FALSE);
         Apple_StopSession(&sess);
-        g_isSyncing = 0;
-        EnableWindow(g_hBtnPushAlbum, TRUE);
-        EnableWindow(g_hBtnAddTracks, TRUE);
-        EnableWindow(g_hBtnExport, TRUE);
-        EnableWindow(g_hBtnRefresh, TRUE);
-        if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, TRUE);
-        EnableWindow(g_hBtnSyncQueue, TRUE);
+        SetSyncUiLocked(0);
         return 0;
     }
     DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal", tempWal);
@@ -3008,13 +4367,7 @@ DWORD WINAPI RepairLibraryWorker(LPVOID param) {
         swprintf(g_statusText, 256, L"Repair failed: Could not open database.");
         InvalidateRect(g_hMainWnd, NULL, FALSE);
         Apple_StopSession(&sess);
-        g_isSyncing = 0;
-        EnableWindow(g_hBtnPushAlbum, TRUE);
-        EnableWindow(g_hBtnAddTracks, TRUE);
-        EnableWindow(g_hBtnExport, TRUE);
-        EnableWindow(g_hBtnRefresh, TRUE);
-        if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, TRUE);
-        EnableWindow(g_hBtnSyncQueue, TRUE);
+        SetSyncUiLocked(0);
         return 0;
     }
 
@@ -3112,22 +4465,21 @@ DWORD WINAPI RepairLibraryWorker(LPVOID param) {
         "DELETE FROM album WHERE album_pid NOT IN (SELECT DISTINCT album_pid FROM item WHERE album_pid > 0);",
         NULL, NULL, NULL);
 
-    // Delete orphaned artists
+    // Delete orphaned artists & companion rows
     pSqlExec(db,
         "DELETE FROM album_artist WHERE album_artist_pid NOT IN (SELECT DISTINCT album_artist_pid FROM item WHERE album_artist_pid > 0 UNION SELECT DISTINCT album_artist_pid FROM album WHERE album_artist_pid > 0);"
         "DELETE FROM item_artist WHERE item_artist_pid NOT IN (SELECT DISTINCT item_artist_pid FROM item WHERE item_artist_pid > 0);"
         "DELETE FROM artwork_token WHERE (entity_type = 4 AND entity_pid NOT IN (SELECT album_pid FROM album)) OR (entity_type = 0 AND entity_pid NOT IN (SELECT item_pid FROM item));"
-        "DELETE FROM item_store WHERE item_pid NOT IN (SELECT item_pid FROM item);",
+        "DELETE FROM best_artwork_token WHERE (entity_type = 4 AND entity_pid NOT IN (SELECT album_pid FROM album)) OR (entity_type = 0 AND entity_pid NOT IN (SELECT item_pid FROM item));"
+        "DELETE FROM item_store WHERE item_pid NOT IN (SELECT item_pid FROM item);"
+        "DELETE FROM item_search WHERE item_pid NOT IN (SELECT item_pid FROM item);"
+        "DELETE FROM item_video WHERE item_pid NOT IN (SELECT item_pid FROM item);"
+        "DELETE FROM chapter WHERE item_pid NOT IN (SELECT item_pid FROM item);"
+        "DELETE FROM lyrics WHERE item_pid NOT IN (SELECT item_pid FROM item);",
         NULL, NULL, NULL);
 
     swprintf(g_statusText, 256, L"Normalizing metadata, sort fields, and playback counters...");
     InvalidateRect(g_hMainWnd, NULL, FALSE);
-
-    // Normalize sort fields
-    pSqlExec(db, "UPDATE item_extra SET sort_title = title WHERE sort_title IS NULL OR sort_title = '';", NULL, NULL, NULL);
-    pSqlExec(db, "UPDATE album SET sort_album = album WHERE sort_album IS NULL OR sort_album = '';", NULL, NULL, NULL);
-    pSqlExec(db, "UPDATE album_artist SET sort_album_artist = album_artist WHERE sort_album_artist IS NULL OR sort_album_artist = '';", NULL, NULL, NULL);
-    pSqlExec(db, "UPDATE item_artist SET sort_item_artist = item_artist WHERE sort_item_artist IS NULL OR sort_item_artist = '';", NULL, NULL, NULL);
 
     // Fix item_playback duration, sample_rate, format
     pSqlExec(db,
@@ -3165,6 +4517,35 @@ DWORD WINAPI RepairLibraryWorker(LPVOID param) {
         "SET representative_item_pid = (SELECT item_pid FROM item WHERE item.album_pid = album.album_pid LIMIT 1) "
         "WHERE representative_item_pid NOT IN (SELECT item_pid FROM item);", NULL, NULL, NULL);
 
+    swprintf(g_statusText, 256, L"Rebuilding alphabetical sort map and section indexes...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    pSqlExec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
+    RebuildSortMapAndOrders(db);
+
+    long long repMaxRev = 0;
+    sqlite3_stmt *sRepRev = NULL;
+    if (pSqlPrepare(db, "SELECT COALESCE(MAX(revision), 0) FROM entity_revision;", -1, &sRepRev, NULL) == 0 && sRepRev) {
+        if (pSqlStep(sRepRev) == 100) repMaxRev = pSqlColInt64(sRepRev, 0);
+        pSqlFinalize(sRepRev);
+    }
+    sqlite3_stmt *sAlbRev = NULL;
+    if (pSqlPrepare(db, "SELECT album_pid FROM album;", -1, &sAlbRev, NULL) == 0 && sAlbRev) {
+        while (pSqlStep(sAlbRev) == 100) {
+            long long apid = pSqlColInt64(sAlbRev, 0);
+            char sqlR[256];
+            snprintf(sqlR, sizeof(sqlR), "INSERT OR REPLACE INTO entity_revision (revision, entity_pid, class, deleted, revision_type) VALUES (%lld, %lld, 4, 0, 1);", ++repMaxRev, apid);
+            pSqlExec(db, sqlR, NULL, NULL, NULL);
+        }
+        pSqlFinalize(sAlbRev);
+    }
+    long repNowMac = (long)(time(NULL) - 978307200);
+    char sqlRepProp[256];
+    snprintf(sqlRepProp, sizeof(sqlRepProp), "UPDATE _MLDatabaseProperties SET value = '%ld.0' WHERE key = 'MPDateLastSynced';", repNowMac);
+    pSqlExec(db, sqlRepProp, NULL, NULL, NULL);
+
+    pSqlExec(db, "COMMIT;", NULL, NULL, NULL);
+
     swprintf(g_statusText, 256, L"Compacting database and vacuuming...");
     InvalidateRect(g_hMainWnd, NULL, FALSE);
 
@@ -3199,13 +4580,7 @@ DWORD WINAPI RepairLibraryWorker(LPVOID param) {
     LoadDeviceLibrary();
     PopulateListView();
 
-    g_isSyncing = 0;
-    EnableWindow(g_hBtnPushAlbum, TRUE);
-    EnableWindow(g_hBtnAddTracks, TRUE);
-    EnableWindow(g_hBtnExport, TRUE);
-    EnableWindow(g_hBtnRefresh, TRUE);
-    if (g_hBtnRepairLib) EnableWindow(g_hBtnRepairLib, TRUE);
-    EnableWindow(g_hBtnSyncQueue, TRUE);
+    SetSyncUiLocked(0);
     InvalidateRect(g_hMainWnd, NULL, FALSE);
 
     wchar_t summaryMsg[1024];
@@ -3213,8 +4588,8 @@ DWORD WINAPI RepairLibraryWorker(LPVOID param) {
         L"Comprehensive Library Repair Complete!\n\n"
         L"• Verified Physical Tracks: %d\n"
         L"• Ghost Tracks Removed: %d\n"
-        L"• Sort Metadata & Playback Durations: Normalized\n"
-        L"• Apple Music Media Flags: Restored (media_type = 8)\n"
+        L"• Alphabetical Sort Map & Section Indexes: Rebuilt\n"
+        L"• Playback Durations & Visibility Flags: Restored\n"
         L"• Database VACUUM: Finished\n\n"
         L"Safety backup created at:\n%hs",
         verifiedFilesCount, ghostTracksCount, backupPath);
@@ -3235,15 +4610,958 @@ void OnRepairLibraryClicked() {
     int res = MessageBoxW(g_hMainWnd, 
         L"The Comprehensive Library Repair will perform the following actions:\n\n"
         L"1. Verify every physical audio file on iPhone storage against the database.\n"
-        L"2. Prune ghost tracks and empty album shells.\n"
-        L"3. Normalize all track and album metadata, sort titles, and duration counters.\n"
-        L"4. Restore Apple Music visibility flags (media_type = 8, in_my_library = 1).\n"
-        L"5. Compact, vacuum, and rebuild database indexes without rebooting your phone.\n\n"
+        L"2. Prune ghost tracks, orphaned rows, and empty album shells.\n"
+        L"3. Rebuild the global alphabetical sort_map and A-Z/# section indexes.\n"
+        L"4. Normalize playback durations and Apple Music visibility flags.\n"
+        L"5. Compact, vacuum, and reload MediaLibrary without rebooting your phone.\n\n"
         L"A safety backup of your database will be created before any changes.\n\n"
         L"Do you want to proceed with the repair?",
         L"Repair iPhone Music Library", MB_YESNO | MB_ICONQUESTION);
     if (res == IDYES) {
         CreateThread(NULL, 0, RepairLibraryWorker, NULL, 0, NULL);
+    }
+}
+
+#define IDC_OPT_SORTREGIME 3001
+#define IDC_OPT_OVERRIDES  3002
+#define IDC_OPT_TRANSCODE  3003
+#define IDC_OPT_APPLYSORT  3004
+#define IDC_OPT_LOADDB     3005
+#define IDC_OPT_REENCODE   3006
+
+static void BumpEntityRevisionsForTable(sqlite3 *db, const char *selectSql, int classId, long long *ioMaxRev) {
+    if (!pSqlPrepare || !pSqlExec) return;
+    sqlite3_stmt *st = NULL;
+    if (pSqlPrepare(db, selectSql, -1, &st, NULL) == 0 && st) {
+        while (pSqlStep(st) == 100) {
+            long long pid = pSqlColInt64(st, 0);
+            char sqlR[256];
+            snprintf(sqlR, sizeof(sqlR), "INSERT OR REPLACE INTO entity_revision (revision, entity_pid, class, deleted, revision_type) VALUES (%lld, %lld, %d, 0, 1);", ++(*ioMaxRev), pid, classId);
+            pSqlExec(db, sqlR, NULL, NULL, NULL);
+        }
+        pSqlFinalize(st);
+    }
+}
+
+DWORD WINAPI ApplySortRegimeWorker(LPVOID param) {
+    (void)param;
+    if (!g_deviceConnected || !g_currentDeviceId) {
+        MessageBoxW(g_hMainWnd, L"Please connect your iPhone via USB first.", L"iPhone Not Connected", MB_ICONWARNING);
+        return 0;
+    }
+    if (!pSqlOpen || !pSqlPrepare || !pSqlStep || !pSqlExec || !pSqlFinalize) {
+        MessageBoxW(g_hMainWnd, L"Database engine (winsqlite3.dll) is unavailable.", L"Database Error", MB_ICONERROR);
+        return 0;
+    }
+
+    SetSyncUiLocked(1);
+    swprintf(g_statusText, 256, L"Applying custom sort rules to iPhone...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    AppleSession sess;
+    if (!Apple_StartSession(&sess, g_currentDeviceId, g_currentDeviceUdid)) {
+        swprintf(g_statusText, 256, L"Sort update failed: Could not connect to device.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        MessageBoxW(g_hMainWnd, L"Failed to connect to iPhone.\nPlease ensure device is connected and unlocked.", L"Sort Error", MB_ICONERROR);
+        SetSyncUiLocked(0);
+        return 0;
+    }
+
+    char tempPath[MAX_PATH] = {0}, tempDb[MAX_PATH], tempWal[MAX_PATH], tempShm[MAX_PATH];
+    GetTempPathA(MAX_PATH, tempPath);
+    snprintf(tempDb, sizeof(tempDb), "%sEyeChoons_Sort_%lu.db", tempPath, GetCurrentProcessId());
+    snprintf(tempWal, sizeof(tempWal), "%s-wal", tempDb);
+    snprintf(tempShm, sizeof(tempShm), "%s-shm", tempDb);
+    DeleteFileA(tempDb);
+    DeleteFileA(tempWal);
+    DeleteFileA(tempShm);
+
+    if (!DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb", tempDb)) {
+        swprintf(g_statusText, 256, L"Sort update failed: Could not read MediaLibrary.sqlitedb.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        Apple_StopSession(&sess);
+        SetSyncUiLocked(0);
+        return 0;
+    }
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal", tempWal);
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm", tempShm);
+
+    // Safety backup before modifying DB
+    char backupDir[MAX_PATH];
+    GetAppDataBackupDir(backupDir, sizeof(backupDir));
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char backupPath[MAX_PATH];
+    snprintf(backupPath, sizeof(backupPath), "%s\\MediaLibrary_SortBackup_%04d%02d%02d_%02d%02d%02d.sqlitedb",
+             backupDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    CopyFileA(tempDb, backupPath, FALSE);
+
+    sqlite3 *db = NULL;
+    if (pSqlOpen(tempDb, &db) != 0 || !db) {
+        swprintf(g_statusText, 256, L"Sort update failed: Could not open database.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        Apple_StopSession(&sess);
+        SetSyncUiLocked(0);
+        return 0;
+    }
+
+    pSqlExec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+    pSqlExec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
+
+    int sortMapEntries = RebuildSortMapAndOrders(db);
+
+    long long maxRev = 0;
+    sqlite3_stmt *sRev = NULL;
+    if (pSqlPrepare(db, "SELECT COALESCE(MAX(revision), 0) FROM entity_revision;", -1, &sRev, NULL) == 0 && sRev) {
+        if (pSqlStep(sRev) == 100) maxRev = pSqlColInt64(sRev, 0);
+        pSqlFinalize(sRev);
+    }
+    BumpEntityRevisionsForTable(db, "SELECT album_pid FROM album;", 4, &maxRev);
+    BumpEntityRevisionsForTable(db, "SELECT album_artist_pid FROM album_artist;", 7, &maxRev);
+
+    long nowMac = (long)(time(NULL) - 978307200);
+    char sqlProp[256];
+    snprintf(sqlProp, sizeof(sqlProp), "UPDATE _MLDatabaseProperties SET value = '%ld.0' WHERE key = 'MPDateLastSynced';", nowMac);
+    pSqlExec(db, sqlProp, NULL, NULL, NULL);
+    pSqlExec(db, "COMMIT;", NULL, NULL, NULL);
+
+    pSqlExec(db, "PRAGMA journal_mode = DELETE;", NULL, NULL, NULL);
+    pSqlExec(db, "VACUUM;", NULL, NULL, NULL);
+    pSqlClose(db);
+
+    swprintf(g_statusText, 256, L"Uploading updated sort index to iPhone...");
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncWillStart");
+    Sleep(200);
+
+    int upOk = UploadAfcFile(&sess, tempDb, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
+    if (upOk) {
+        Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal");
+        Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm");
+        Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
+        Sleep(300);
+        swprintf(g_statusText, 256, L"Custom sorting applied (%d sort_map entries).", sortMapEntries);
+    } else {
+        swprintf(g_statusText, 256, L"Error: Failed to upload updated database.");
+    }
+
+    Apple_StopSession(&sess);
+    DeleteFileA(tempDb);
+    DeleteFileA(tempWal);
+    DeleteFileA(tempShm);
+
+    LoadDeviceLibrary();
+    PopulateListView();
+    SetSyncUiLocked(0);
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    if (upOk) {
+        wchar_t msg[512];
+        swprintf(msg, 512,
+            L"Custom sorting rules applied to iPhone!\n\n"
+            L"• Updated sort_map entries: %d\n"
+            L"• Custom override rules active: %d\n\n"
+            L"Re-open Apple Music or wait a moment for the library index to refresh.",
+            sortMapEntries, g_sortOverrideCount);
+        MessageBoxW(g_hMainWnd, msg, L"Sorting Updated", MB_ICONINFORMATION);
+    } else {
+        MessageBoxW(g_hMainWnd, L"Failed to upload updated database to iPhone.", L"Sort Error", MB_ICONERROR);
+    }
+    return 0;
+}
+
+typedef struct {
+    long long itemPid;
+    char title[256];
+    char artist[256];
+    char origLocation[64];
+    char remoteDir[64];
+    char origRemotePath[256];
+    char newLocation[64];
+    char newRemotePath[256];
+    long long origSize;
+    long long newSize;
+    long long durationMs;
+    int audioFormat;
+    int bitRate;
+    int isLossless;
+    int converted;
+} ReencodeCand;
+
+typedef struct {
+    long long *pids;
+    int selectedCount;
+    TranscodeMode mode;
+} ReencodeJob;
+
+static int ApplyReencodeDbUpdates(sqlite3 *db, const ReencodeCand *cands, int candCount, int targetKbps, long nowMac) {
+    if (!db || !cands || !pSqlPrepare || !pSqlStep || !pSqlFinalize || !pSqlBindText || !pSqlBindInt64 || !pSqlExec) return 0;
+
+    long long maxRev = 0;
+    sqlite3_stmt *sRev = NULL;
+    if (pSqlPrepare(db, "SELECT COALESCE(MAX(revision), 0) FROM entity_revision;", -1, &sRev, NULL) == 0 && sRev) {
+        if (pSqlStep(sRev) == 100) maxRev = pSqlColInt64(sRev, 0);
+        pSqlFinalize(sRev);
+    }
+
+    sqlite3_stmt *upExtra = NULL, *upState = NULL, *upPlayback = NULL, *insRev = NULL;
+    pSqlPrepare(db, "UPDATE item_extra SET location = ?1, file_size = ?2, location_kind_id = 12, date_modified = ?3 WHERE item_pid = ?4;", -1, &upExtra, NULL);
+    pSqlPrepare(db, "UPDATE item_state SET location = ?1 WHERE item_pid = ?2;", -1, &upState, NULL);
+    pSqlPrepare(db, "UPDATE item_playback SET audio_format = 502, bit_rate = ?1, codec_type = 0, codec_subtype = 0 WHERE item_pid = ?2;", -1, &upPlayback, NULL);
+    pSqlPrepare(db, "INSERT OR REPLACE INTO entity_revision (revision, entity_pid, class, deleted, revision_type) VALUES (?1, ?2, 0, 0, 1);", -1, &insRev, NULL);
+
+    int updated = 0;
+    for (int i = 0; i < candCount; i++) {
+        if (!cands[i].converted) continue;
+        if (upExtra) {
+            pSqlBindText(upExtra, 1, cands[i].newLocation, -1, SQLITE_TRANSIENT_CB);
+            pSqlBindInt64(upExtra, 2, cands[i].newSize);
+            pSqlBindInt64(upExtra, 3, (long long)nowMac);
+            pSqlBindInt64(upExtra, 4, cands[i].itemPid);
+            pSqlStep(upExtra);
+            if (pSqlReset) pSqlReset(upExtra);
+        }
+        if (upState) {
+            pSqlBindText(upState, 1, cands[i].newLocation, -1, SQLITE_TRANSIENT_CB);
+            pSqlBindInt64(upState, 2, cands[i].itemPid);
+            pSqlStep(upState);
+            if (pSqlReset) pSqlReset(upState);
+        }
+        if (upPlayback) {
+            pSqlBindInt64(upPlayback, 1, (long long)targetKbps);
+            pSqlBindInt64(upPlayback, 2, cands[i].itemPid);
+            pSqlStep(upPlayback);
+            if (pSqlReset) pSqlReset(upPlayback);
+        }
+        if (insRev) {
+            pSqlBindInt64(insRev, 1, ++maxRev);
+            pSqlBindInt64(insRev, 2, cands[i].itemPid);
+            pSqlStep(insRev);
+            if (pSqlReset) pSqlReset(insRev);
+        }
+        updated++;
+    }
+
+    if (upExtra) pSqlFinalize(upExtra);
+    if (upState) pSqlFinalize(upState);
+    if (upPlayback) pSqlFinalize(upPlayback);
+    if (insRev) pSqlFinalize(insRev);
+
+    char sqlProp[256];
+    snprintf(sqlProp, sizeof(sqlProp), "UPDATE _MLDatabaseProperties SET value = '%ld.0' WHERE key = 'MPDateLastSynced';", nowMac);
+    pSqlExec(db, sqlProp, NULL, NULL, NULL);
+    return updated;
+}
+
+static int IsPidInReencodeJob(const ReencodeJob *job, long long pid) {
+    if (!job || job->selectedCount <= 0 || !job->pids) return 1;
+    for (int i = 0; i < job->selectedCount; i++) {
+        if (job->pids[i] == pid) return 1;
+    }
+    return 0;
+}
+
+DWORD WINAPI ReencodeLibraryWorker(LPVOID param) {
+    ReencodeJob *job = (ReencodeJob *)param;
+    if (!job) return 0;
+
+    int targetKbps = 192, cutoffKbps = 220;
+    if (!GetTranscodeModeParams(job->mode, &targetKbps, &cutoffKbps) || !g_deviceConnected || !g_currentDeviceId) {
+        free(job->pids);
+        free(job);
+        return 0;
+    }
+    if (!pSqlOpen || !pSqlPrepare || !pSqlStep || !pSqlFinalize || !pSqlExec) {
+        MessageBoxW(g_hMainWnd, L"Database engine (winsqlite3.dll) is unavailable.", L"Database Error", MB_ICONERROR);
+        free(job->pids);
+        free(job);
+        return 0;
+    }
+
+    SetSyncUiLocked(1);
+    swprintf(g_statusText, 256, L"Scanning iPhone library for tracks above %d kbps...", cutoffKbps);
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    AppleSession sess;
+    if (!Apple_StartSession(&sess, g_currentDeviceId, g_currentDeviceUdid)) {
+        swprintf(g_statusText, 256, L"Re-encode failed: Could not connect to iPhone.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        MessageBoxW(g_hMainWnd, L"Failed to connect to iPhone.\nPlease ensure device is connected and unlocked.", L"Connection Error", MB_ICONERROR);
+        free(job->pids);
+        free(job);
+        SetSyncUiLocked(0);
+        return 0;
+    }
+
+    char tempPath[MAX_PATH] = {0}, tempDb[MAX_PATH], tempWal[MAX_PATH], tempShm[MAX_PATH];
+    GetTempPathA(MAX_PATH, tempPath);
+    snprintf(tempDb, sizeof(tempDb), "%sEyeChoons_Reenc_%lu.db", tempPath, GetCurrentProcessId());
+    snprintf(tempWal, sizeof(tempWal), "%s-wal", tempDb);
+    snprintf(tempShm, sizeof(tempShm), "%s-shm", tempDb);
+    DeleteFileA(tempDb);
+    DeleteFileA(tempWal);
+    DeleteFileA(tempShm);
+
+    if (!DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb", tempDb)) {
+        swprintf(g_statusText, 256, L"Re-encode failed: Could not read MediaLibrary.sqlitedb.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        Apple_StopSession(&sess);
+        free(job->pids);
+        free(job);
+        SetSyncUiLocked(0);
+        return 0;
+    }
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal", tempWal);
+    DownloadAfcFile(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm", tempShm);
+
+    // Safety backup before modifying DB or audio files
+    char backupDir[MAX_PATH];
+    GetAppDataBackupDir(backupDir, sizeof(backupDir));
+    SYSTEMTIME stTime;
+    GetLocalTime(&stTime);
+    char backupPath[MAX_PATH];
+    snprintf(backupPath, sizeof(backupPath), "%s\\MediaLibrary_ReencBackup_%04d%02d%02d_%02d%02d%02d.sqlitedb",
+             backupDir, stTime.wYear, stTime.wMonth, stTime.wDay, stTime.wHour, stTime.wMinute, stTime.wSecond);
+    CopyFileA(tempDb, backupPath, FALSE);
+
+    sqlite3 *db = NULL;
+    if (pSqlOpen(tempDb, &db) != 0 || !db) {
+        swprintf(g_statusText, 256, L"Re-encode failed: Could not open MediaLibrary database.");
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        Apple_StopSession(&sess);
+        DeleteFileA(tempDb); DeleteFileA(tempWal); DeleteFileA(tempShm);
+        free(job->pids); free(job);
+        SetSyncUiLocked(0);
+        return 0;
+    }
+    pSqlExec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+
+    int cap = 256, candCount = 0;
+    ReencodeCand *cands = (ReencodeCand *)calloc((size_t)cap, sizeof(ReencodeCand));
+    const char *qScan =
+        "SELECT i.item_pid, "
+        "       COALESCE(ie.title, 'Unknown Title'), "
+        "       COALESCE(ia.item_artist, 'Unknown Artist'), "
+        "       COALESCE(ie.location, ''), "
+        "       COALESCE(bl.path, 'iTunes_Control/Music/F00'), "
+        "       COALESCE(ie.file_size, 0), "
+        "       COALESCE(ie.total_time_ms, 0), "
+        "       COALESCE(ip.audio_format, 0), "
+        "       COALESCE(ip.bit_rate, 0) "
+        "FROM item i "
+        "JOIN item_extra ie ON i.item_pid = ie.item_pid "
+        "LEFT JOIN item_artist ia ON i.item_artist_pid = ia.item_artist_pid "
+        "LEFT JOIN item_playback ip ON i.item_pid = ip.item_pid "
+        "LEFT JOIN base_location bl ON i.base_location_id = bl.base_location_id;";
+
+    sqlite3_stmt *stmt = NULL;
+    if (cands && pSqlPrepare(db, qScan, -1, &stmt, NULL) == 0 && stmt) {
+        while (pSqlStep(stmt) == 100) {
+            long long pid = pSqlColInt64(stmt, 0);
+            if (!IsPidInReencodeJob(job, pid)) continue;
+            const char *title = (const char *)pSqlColText(stmt, 1);
+            const char *artist = (const char *)pSqlColText(stmt, 2);
+            const char *loc = (const char *)pSqlColText(stmt, 3);
+            const char *dir = (const char *)pSqlColText(stmt, 4);
+            long long fSize = pSqlColInt64(stmt, 5);
+            long long durMs = pSqlColInt64(stmt, 6);
+            int afmt = (int)pSqlColInt64(stmt, 7);
+            int br = (int)pSqlColInt64(stmt, 8);
+            int dummyKbps = 0, isLossless = 0;
+
+            if (!ShouldReencodeDeviceTrack(loc, afmt, fSize, durMs, br, job->mode, &dummyKbps, &isLossless)) {
+                continue;
+            }
+            if (candCount >= cap) {
+                int newCap = cap * 2;
+                ReencodeCand *grown = (ReencodeCand *)realloc(cands, sizeof(ReencodeCand) * (size_t)newCap);
+                if (!grown) break;
+                memset(grown + cap, 0, sizeof(ReencodeCand) * (size_t)(newCap - cap));
+                cands = grown;
+                cap = newCap;
+            }
+            ReencodeCand *c = &cands[candCount++];
+            c->itemPid = pid;
+            snprintf(c->title, sizeof(c->title), "%s", title ? title : "");
+            snprintf(c->artist, sizeof(c->artist), "%s", artist ? artist : "");
+            snprintf(c->origLocation, sizeof(c->origLocation), "%s", loc ? loc : "");
+            snprintf(c->remoteDir, sizeof(c->remoteDir), "%s", dir ? dir : "iTunes_Control/Music/F00");
+            snprintf(c->origRemotePath, sizeof(c->origRemotePath), "/%s/%s", c->remoteDir, c->origLocation);
+            c->origSize = fSize;
+            c->durationMs = durMs;
+            c->audioFormat = afmt;
+            c->bitRate = br;
+            c->isLossless = isLossless;
+        }
+        pSqlFinalize(stmt);
+    }
+
+    if (candCount == 0) {
+        pSqlClose(db);
+        Apple_StopSession(&sess);
+        DeleteFileA(tempDb); DeleteFileA(tempWal); DeleteFileA(tempShm);
+        free(cands);
+        free(job->pids);
+        free(job);
+        SetSyncUiLocked(0);
+        swprintf(g_statusText, 256, L"No qualifying tracks exceeded the AAC %d kbps cutoff.", targetKbps);
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+        wchar_t msgEmpty[256];
+        swprintf(msgEmpty, 256, L"No tracks in the selected scope are lossless or above %d kbps.\nYour library is already compact!", cutoffKbps);
+        MessageBoxW(g_hMainWnd, msgEmpty, L"Library Already Optimized", MB_ICONINFORMATION);
+        return 0;
+    }
+
+    srand((unsigned int)(time(NULL) ^ GetTickCount()));
+    int convertedCount = 0;
+    int skippedCount = 0;
+    long long bytesBefore = 0;
+    long long bytesAfter = 0;
+
+    for (int i = 0; i < candCount; i++) {
+        ReencodeCand *c = &cands[i];
+        wchar_t wTitle[128] = {0}, wArtist[128] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, c->title, -1, wTitle, 128);
+        MultiByteToWideChar(CP_UTF8, 0, c->artist, -1, wArtist, 128);
+        double savedMb = (double)(bytesBefore - bytesAfter) / (1024.0 * 1024.0);
+        if (savedMb < 0.0) savedMb = 0.0;
+        swprintf(g_statusText, 256, L"Re-encoding %d/%d to AAC %dk: %ls - %ls (Reclaimed %.1f MB)",
+                 i + 1, candCount, targetKbps, wArtist, wTitle, savedMb);
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+        const char *dot = strrchr(c->origLocation, '.');
+        const char *srcExt = (dot && strlen(dot) < 12) ? dot : ".mp3";
+        char localSrcA[MAX_PATH], localDstA[MAX_PATH];
+        snprintf(localSrcA, sizeof(localSrcA), "%sEyeChoons_rsrc_%lu_%d%s", tempPath, GetCurrentProcessId(), i, srcExt);
+        snprintf(localDstA, sizeof(localDstA), "%sEyeChoons_rdst_%lu_%d.m4a", tempPath, GetCurrentProcessId(), i);
+        DeleteFileA(localSrcA);
+        DeleteFileA(localDstA);
+
+        if (!DownloadAfcFile(&sess, c->origRemotePath, localSrcA)) {
+            DeleteFileA(localSrcA);
+            skippedCount++;
+            continue;
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA fadSrc;
+        if (c->origSize <= 0 && GetFileAttributesExA(localSrcA, GetFileExInfoStandard, &fadSrc)) {
+            c->origSize = (long long)(((unsigned long long)fadSrc.nFileSizeHigh << 32) | fadSrc.nFileSizeLow);
+        }
+
+        wchar_t wSrc[MAX_PATH], wDst[MAX_PATH];
+        MultiByteToWideChar(CP_ACP, 0, localSrcA, -1, wSrc, MAX_PATH);
+        MultiByteToWideChar(CP_ACP, 0, localDstA, -1, wDst, MAX_PATH);
+
+        int txOk = MFTranscodeToM4A(wSrc, wDst, (UINT32)(targetKbps * 1000));
+        DeleteFileA(localSrcA);
+
+        long long dstSize = 0;
+        WIN32_FILE_ATTRIBUTE_DATA fadDst;
+        if (txOk && GetFileAttributesExA(localDstA, GetFileExInfoStandard, &fadDst)) {
+            dstSize = (long long)(((unsigned long long)fadDst.nFileSizeHigh << 32) | fadDst.nFileSizeLow);
+        }
+
+        if (!txOk || dstSize <= 1024 || (!c->isLossless && c->origSize > 0 && dstSize >= c->origSize)) {
+            DeleteFileA(localDstA);
+            skippedCount++;
+            continue;
+        }
+
+        // Generate a fresh 4-letter .m4a location inside the same Fxx folder so Apple Music refreshes cleanly
+        char randChars[5] = {0};
+        for (int attempt = 0; attempt < 8; attempt++) {
+            for (int k = 0; k < 4; ++k) randChars[k] = 'A' + (rand() % 26);
+            snprintf(c->newLocation, sizeof(c->newLocation), "%s.m4a", randChars);
+            if (_stricmp(c->newLocation, c->origLocation) != 0) break;
+        }
+        snprintf(c->newRemotePath, sizeof(c->newRemotePath), "/%s/%s", c->remoteDir, c->newLocation);
+
+        int uploaded = UploadAfcFile(&sess, localDstA, c->newRemotePath);
+        DeleteFileA(localDstA);
+        if (!uploaded) {
+            Apple_AfcRemovePath(&sess, c->newRemotePath);
+            skippedCount++;
+            continue;
+        }
+
+        c->newSize = dstSize;
+        c->converted = 1;
+        convertedCount++;
+        bytesBefore += c->origSize;
+        bytesAfter += c->newSize;
+    }
+
+    int upDbOk = 0;
+    if (convertedCount > 0) {
+        swprintf(g_statusText, 256, L"Updating MediaLibrary database for %d re-encoded tracks...", convertedCount);
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+        long nowMac = (long)(time(NULL) - 978307200);
+        pSqlExec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
+        ApplyReencodeDbUpdates(db, cands, candCount, targetKbps, nowMac);
+        pSqlExec(db, "COMMIT;", NULL, NULL, NULL);
+        pSqlExec(db, "PRAGMA journal_mode = DELETE;", NULL, NULL, NULL);
+        pSqlExec(db, "VACUUM;", NULL, NULL, NULL);
+        pSqlClose(db);
+        db = NULL;
+
+        Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncWillStart");
+        Sleep(200);
+
+        upDbOk = UploadAfcFile(&sess, tempDb, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
+        if (upDbOk) {
+            Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-wal");
+            Apple_AfcRemovePath(&sess, "/iTunes_Control/iTunes/MediaLibrary.sqlitedb-shm");
+            // Delete old source audio files ONLY after DB commit + upload succeeded!
+            for (int i = 0; i < candCount; i++) {
+                if (cands[i].converted && strcmp(cands[i].origRemotePath, cands[i].newRemotePath) != 0) {
+                    Apple_AfcRemovePath(&sess, cands[i].origRemotePath);
+                }
+            }
+            Apple_PostNotification(&sess, "com.apple.itunes-mobdev.syncDidFinish");
+            Sleep(300);
+        } else {
+            for (int i = 0; i < candCount; i++) {
+                if (cands[i].converted) {
+                    Apple_AfcRemovePath(&sess, cands[i].newRemotePath);
+                }
+            }
+        }
+    }
+
+    if (db) pSqlClose(db);
+    Apple_StopSession(&sess);
+    DeleteFileA(tempDb); DeleteFileA(tempWal); DeleteFileA(tempShm);
+    free(cands);
+    free(job->pids);
+    free(job);
+
+    LoadDeviceLibrary();
+    PopulateListView();
+    SetSyncUiLocked(0);
+
+    double totalBeforeMb = (double)bytesBefore / (1024.0 * 1024.0);
+    double totalAfterMb = (double)bytesAfter / (1024.0 * 1024.0);
+    double reclaimedMb = totalBeforeMb - totalAfterMb;
+    if (reclaimedMb < 0.0) reclaimedMb = 0.0;
+    double pctSaved = (bytesBefore > 0) ? (100.0 * (double)(bytesBefore - bytesAfter) / (double)bytesBefore) : 0.0;
+
+    if (convertedCount == 0 || !upDbOk) {
+        swprintf(g_statusText, 256, L"Re-encode finished: %d skipped, DB uploaded=%d.", skippedCount, upDbOk);
+    } else {
+        swprintf(g_statusText, 256, L"Re-encoded %d tracks to AAC %dk (Reclaimed %.1f MB).",
+                 convertedCount, targetKbps, reclaimedMb);
+    }
+    InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+    if (upDbOk && convertedCount > 0) {
+        wchar_t summary[1024];
+        swprintf(summary, 1024,
+            L"iPhone Library Re-encoding Complete!\n\n"
+            L"• Target Format: AAC-LC (.m4a) at %d kbps\n"
+            L"• Tracks Re-encoded: %d\n"
+            L"• Tracks Skipped / Already Compact: %d\n"
+            L"• Before Size: %.2f MB -> After Size: %.2f MB\n"
+            L"• Space Reclaimed: %.2f MB (%.1f%% smaller)\n\n"
+            L"Safety backup saved to:\n%hs",
+            targetKbps, convertedCount, skippedCount,
+            totalBeforeMb, totalAfterMb, reclaimedMb, pctSaved, backupPath);
+        MessageBoxW(g_hMainWnd, summary, L"Library Re-encoding Complete", MB_ICONINFORMATION);
+    } else if (convertedCount > 0 && !upDbOk) {
+        MessageBoxW(g_hMainWnd, L"Failed to upload updated MediaLibrary.sqlitedb to iPhone. Original tracks were preserved.", L"Re-encode Upload Error", MB_ICONERROR);
+    } else {
+        MessageBoxW(g_hMainWnd, L"No tracks were replaced (all qualifying candidates were already compact or unavailable).", L"Re-encode Finished", MB_ICONINFORMATION);
+    }
+    return 0;
+}
+
+void OnReencodeLibraryClicked(int selectedOnly) {
+    if (!g_deviceConnected || !g_currentDeviceId) {
+        MessageBoxW(g_hMainWnd, L"Please connect your iPhone via USB first.", L"iPhone Not Connected", MB_ICONWARNING);
+        return;
+    }
+    if (g_isSyncing) {
+        MessageBoxW(g_hMainWnd, L"A transfer or sync operation is currently in progress.", L"Busy", MB_ICONINFORMATION);
+        return;
+    }
+
+    TranscodeMode mode = (g_transcodeMode != TRANSCODE_OFF) ? g_transcodeMode : TRANSCODE_AUTO_192;
+    int targetKbps = 192, cutoffKbps = 220;
+    GetTranscodeModeParams(mode, &targetKbps, &cutoffKbps);
+
+    ReencodeJob *job = (ReencodeJob *)calloc(1, sizeof(ReencodeJob));
+    if (!job) return;
+    job->mode = mode;
+
+    if (selectedOnly && g_activeView == VIEW_DEVICE_LIBRARY) {
+        int selCount = ListView_GetSelectedCount(g_hListView);
+        if (selCount <= 0) {
+            free(job);
+            return;
+        }
+        job->pids = (long long *)malloc(sizeof(long long) * (size_t)selCount);
+        if (!job->pids) { free(job); return; }
+        int idx = -1;
+        while ((idx = ListView_GetNextItem(g_hListView, idx, LVNI_SELECTED)) != -1 && job->selectedCount < selCount) {
+            int origIdx = (int)LvGetParam(g_hListView, idx);
+            if (origIdx < 0 || origIdx >= g_deviceTrackCount) continue;
+            job->pids[job->selectedCount++] = g_deviceTracks[origIdx].item_pid;
+        }
+        if (job->selectedCount == 0) {
+            free(job->pids); free(job);
+            return;
+        }
+    }
+
+    wchar_t prompt[768];
+    if (selectedOnly) {
+        swprintf(prompt, 768,
+            L"Re-encode qualifying files among %d selected iPhone track%ls to AAC-LC %d kbps (.m4a)?\n\n"
+            L"• Converts lossless (ALAC/FLAC/WAV) and high-bitrate audio above %d kbps.\n"
+            L"• Tracks already at or below %d kbps are skipped to avoid quality loss.\n"
+            L"• Tags, artwork, playlists, and play counts remain intact.\n"
+            L"• Automatic backup of MediaLibrary.sqlitedb created before changes.",
+            job->selectedCount, job->selectedCount == 1 ? L"" : L"s",
+            targetKbps, cutoffKbps, cutoffKbps);
+    } else {
+        swprintf(prompt, 768,
+            L"Scan and re-encode qualifying tracks across your entire iPhone library to AAC-LC %d kbps (.m4a)?\n\n"
+            L"• Converts lossless (ALAC/FLAC/WAV) and high-bitrate audio above %d kbps.\n"
+            L"• Tracks already at or below %d kbps are skipped to prevent pointless loss.\n"
+            L"• Artwork, tags, playlists, and play counts remain untouched.\n"
+            L"• Automatic backup of MediaLibrary.sqlitedb created before changes.",
+            targetKbps, cutoffKbps, cutoffKbps);
+    }
+
+    if (MessageBoxW(g_hMainWnd, prompt, L"Re-encode iPhone Library to AAC", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        free(job->pids);
+        free(job);
+        return;
+    }
+
+    CreateThread(NULL, 0, ReencodeLibraryWorker, job, 0, NULL);
+}
+
+typedef struct {
+    HWND hDlg;
+    HWND hComboSort;
+    HWND hEditOverrides;
+    HWND hComboTranscode;
+    HWND hBtnApplyNow;
+    HWND hBtnReencodeLib;
+    HFONT hFontTitle;
+    HFONT hFontBody;
+    HFONT hFontMono;
+    int done;
+    int resultAction; // 0 = cancel, 1 = save, 2 = save + apply sort, 3 = save + reencode lib
+} OptionsDlgState;
+
+static void PopulateOverridesFromLocalDb(HWND hEditOverrides) {
+    if (!g_localDbPath[0] || !pSqlOpen || !pSqlPrepare || !pSqlStep || !pSqlFinalize) {
+        MessageBoxW(hEditOverrides, L"No cached iPhone database found yet. Refresh or connect your iPhone first.", L"No Cached DB", MB_ICONINFORMATION);
+        return;
+    }
+
+    sqlite3 *db = NULL;
+    if (pSqlOpen(g_localDbPath, &db) != 0 || !db) {
+        MessageBoxW(hEditOverrides, L"Could not open cached local database.", L"Database Error", MB_ICONWARNING);
+        return;
+    }
+
+    int curLenW = GetWindowTextLengthW(hEditOverrides);
+    wchar_t *curW = (wchar_t *)calloc((size_t)(curLenW + 2), sizeof(wchar_t));
+    if (curW && curLenW > 0) GetWindowTextW(hEditOverrides, curW, curLenW + 1);
+    int curU8Len = WideCharToMultiByte(CP_UTF8, 0, curW ? curW : L"", -1, NULL, 0, NULL, NULL);
+    char *curU8 = (char *)calloc((size_t)(curU8Len + 1), 1);
+    if (curU8 && curU8Len > 0) WideCharToMultiByte(CP_UTF8, 0, curW ? curW : L"", -1, curU8, curU8Len, NULL, NULL);
+    if (curW) free(curW);
+
+    size_t bufCap = (size_t)(curU8Len + 32768);
+    char *outU8 = (char *)calloc(bufCap, 1);
+    if (!outU8) { free(curU8); pSqlClose(db); return; }
+    if (curU8 && curU8[0]) {
+        strncpy(outU8, curU8, bufCap - 1);
+        size_t sl = strlen(outU8);
+        if (sl > 0 && outU8[sl - 1] != '\n') strncat(outU8, "\r\n", bufCap - sl - 1);
+    }
+    free(curU8);
+
+    const char *queries[4] = {
+        "SELECT DISTINCT album_artist, sort_album_artist FROM album_artist WHERE album_artist IS NOT NULL AND sort_album_artist IS NOT NULL;",
+        "SELECT DISTINCT item_artist, sort_item_artist FROM item_artist WHERE item_artist IS NOT NULL AND sort_item_artist IS NOT NULL;",
+        "SELECT DISTINCT album, sort_album FROM album WHERE album IS NOT NULL AND sort_album IS NOT NULL;",
+        "SELECT DISTINCT title, sort_title FROM item_extra WHERE title IS NOT NULL AND sort_title IS NOT NULL;"
+    };
+
+    int addedCount = 0;
+    for (int q = 0; q < 4; q++) {
+        sqlite3_stmt *st = NULL;
+        if (pSqlPrepare(db, queries[q], -1, &st, NULL) != 0 || !st) continue;
+        while (pSqlStep(st) == 100) {
+            const char *raw = (const char *)pSqlColText(st, 0);
+            const char *srt = (const char *)pSqlColText(st, 1);
+            if (!raw || !raw[0] || !srt || !srt[0]) continue;
+            if (strcmp(raw, srt) == 0) continue;
+
+            // Skip standard Apple article-stripping ("The "/"An "/"A ") so only true custom overrides surface
+            char artStripped[512] = {0};
+            if (_strnicmp(raw, "The ", 4) == 0 && raw[4]) snprintf(artStripped, sizeof(artStripped), "%s", raw + 4);
+            else if (_strnicmp(raw, "An ", 3) == 0 && raw[3]) snprintf(artStripped, sizeof(artStripped), "%s", raw + 3);
+            else if (_strnicmp(raw, "A ", 2) == 0 && raw[2]) snprintf(artStripped, sizeof(artStripped), "%s", raw + 2);
+            if (artStripped[0] && strcmp(srt, artStripped) == 0) continue;
+
+            char needle[600];
+            snprintf(needle, sizeof(needle), "%s =>", raw);
+            if (strstr(outU8, needle) != NULL) continue;
+
+            char line[1200];
+            snprintf(line, sizeof(line), "%s => %s\r\n", raw, srt);
+            if (strlen(outU8) + strlen(line) + 1 < bufCap) {
+                strcat(outU8, line);
+                addedCount++;
+            }
+        }
+        pSqlFinalize(st);
+    }
+    pSqlClose(db);
+
+    int wNeeded = MultiByteToWideChar(CP_UTF8, 0, outU8, -1, NULL, 0);
+    wchar_t *newW = (wchar_t *)calloc((size_t)(wNeeded + 1), sizeof(wchar_t));
+    if (newW) {
+        MultiByteToWideChar(CP_UTF8, 0, outU8, -1, newW, wNeeded);
+        SetWindowTextW(hEditOverrides, newW);
+        free(newW);
+    }
+    free(outU8);
+
+    if (addedCount == 0) {
+        MessageBoxW(GetParent(hEditOverrides), L"No additional custom sort_ overrides were found in the local database cache.", L"Load Complete", MB_ICONINFORMATION);
+    }
+}
+
+static LRESULT CALLBACK OptionsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    OptionsDlgState *st = (OptionsDlgState *)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CLOSE:
+        if (st) { st->resultAction = 0; st->done = 1; }
+        DestroyWindow(hWnd);
+        return 0;
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (!st) break;
+        if (id == IDCANCEL) {
+            st->resultAction = 0;
+            st->done = 1;
+            DestroyWindow(hWnd);
+            return 0;
+        } else if (id == IDC_OPT_LOADDB) {
+            PopulateOverridesFromLocalDb(st->hEditOverrides);
+            return 0;
+        } else if (id == IDOK || id == IDC_OPT_APPLYSORT || id == IDC_OPT_REENCODE) {
+            int sr = (int)SendMessageW(st->hComboSort, CB_GETCURSEL, 0, 0);
+            if (sr < 0 || sr > SORT_REGIME_STRIP_TRACK_NUMS) sr = SORT_REGIME_APPLE;
+            int tm = (int)SendMessageW(st->hComboTranscode, CB_GETCURSEL, 0, 0);
+            if (tm < 0 || tm > TRANSCODE_AUTO_128) tm = TRANSCODE_OFF;
+
+            if (id == IDC_OPT_REENCODE && tm == TRANSCODE_OFF) {
+                MessageBoxW(hWnd,
+                    L"Select an AAC target bitrate (e.g. AAC 192 kbps - Blind-Test Sweet Spot) in the Transcode dropdown before re-encoding your library.",
+                    L"Choose Target Bitrate", MB_ICONINFORMATION);
+                SetFocus(st->hComboTranscode);
+                return 0;
+            }
+
+            int lenW = GetWindowTextLengthW(st->hEditOverrides);
+            wchar_t *wBuf = (wchar_t *)calloc((size_t)(lenW + 2), sizeof(wchar_t));
+            if (wBuf && lenW > 0) GetWindowTextW(st->hEditOverrides, wBuf, lenW + 1);
+            int u8Len = WideCharToMultiByte(CP_UTF8, 0, wBuf ? wBuf : L"", -1, NULL, 0, NULL, NULL);
+            char *u8Buf = (char *)calloc((size_t)(u8Len + 1), 1);
+            if (u8Buf && u8Len > 0) WideCharToMultiByte(CP_UTF8, 0, wBuf ? wBuf : L"", -1, u8Buf, u8Len, NULL, NULL);
+            if (wBuf) free(wBuf);
+
+            g_sortRegime = sr;
+            g_transcodeMode = tm;
+            SaveSortOverridesFromText(u8Buf ? u8Buf : "");
+            if (u8Buf) free(u8Buf);
+            SaveAppSettings();
+
+            if (id == IDC_OPT_APPLYSORT) st->resultAction = 2;
+            else if (id == IDC_OPT_REENCODE) st->resultAction = 3;
+            else st->resultAction = 1;
+            st->done = 1;
+            DestroyWindow(hWnd);
+            return 0;
+        }
+        break;
+    }
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+void ShowOptionsDialog(void) {
+    OptionsDlgState state;
+    memset(&state, 0, sizeof(state));
+
+    RECT rcMain;
+    GetWindowRect(g_hMainWnd, &rcMain);
+    int dlgW = 556, dlgH = 500;
+    int posX = rcMain.left + ((rcMain.right - rcMain.left) - dlgW) / 2;
+    int posY = rcMain.top + ((rcMain.bottom - rcMain.top) - dlgH) / 2;
+
+    HWND hDlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        L"EyeChoonsOptionsDlg",
+        L"Eye Choons Settings - Sorting & Transcoding",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        posX, posY, dlgW, dlgH,
+        g_hMainWnd, NULL, GetModuleHandleW(NULL), NULL);
+    if (!hDlg) return;
+
+    state.hDlg = hDlg;
+    SetWindowLongPtrW(hDlg, GWLP_USERDATA, (LONG_PTR)&state);
+
+    state.hFontTitle = CreateFontW(16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    state.hFontBody = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    state.hFontMono = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+
+    HWND hLbl1 = CreateWindowW(L"STATIC", L"Alphabetical Sorting Regime",
+        WS_VISIBLE | WS_CHILD, 18, 14, 490, 22, hDlg, NULL, NULL, NULL);
+    SendMessageW(hLbl1, WM_SETFONT, (WPARAM)state.hFontTitle, TRUE);
+
+    state.hComboSort = CreateWindowW(L"COMBOBOX", L"",
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        18, 40, 490, 140, hDlg, (HMENU)IDC_OPT_SORTREGIME, NULL, NULL);
+    SendMessageW(state.hComboSort, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+    SendMessageW(state.hComboSort, CB_ADDSTRING, 0, (LPARAM)L"Apple Standard (Strip 'The / An / A', # at end)");
+    SendMessageW(state.hComboSort, CB_ADDSTRING, 0, (LPARAM)L"Strict Alphabetical (Keep 'The / An / A', # at end)");
+    SendMessageW(state.hComboSort, CB_ADDSTRING, 0, (LPARAM)L"Numbers & Symbols First (# before A-Z, strip 'The / An / A')");
+    SendMessageW(state.hComboSort, CB_ADDSTRING, 0, (LPARAM)L"Strip Track Numbers from Titles ('01. Song' -> 'Song')");
+    SendMessageW(state.hComboSort, CB_SETCURSEL, (WPARAM)g_sortRegime, 0);
+
+    HWND hLbl2 = CreateWindowW(L"STATIC", L"Custom Sort Overrides (one per line: Name => Sort As)",
+        WS_VISIBLE | WS_CHILD, 18, 76, 360, 20, hDlg, NULL, NULL, NULL);
+    SendMessageW(hLbl2, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+
+    HWND hBtnLoadDb = CreateWindowW(L"BUTTON", L"Load from DB",
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+        396, 72, 112, 24, hDlg, (HMENU)IDC_OPT_LOADDB, NULL, NULL);
+    SendMessageW(hBtnLoadDb, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+
+    state.hEditOverrides = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN,
+        18, 100, 490, 175, hDlg, (HMENU)IDC_OPT_OVERRIDES, NULL, NULL);
+    SendMessageW(state.hEditOverrides, WM_SETFONT, (WPARAM)state.hFontMono, TRUE);
+
+    // Populate override editor from %APPDATA%\EyeChoons\sort_overrides.txt (converting \n -> \r\n)
+    char dir[MAX_PATH], ovrPath[MAX_PATH];
+    GetEyeChoonsConfigDir(dir, sizeof(dir));
+    snprintf(ovrPath, sizeof(ovrPath), "%s\\sort_overrides.txt", dir);
+    FILE *fp = fopen(ovrPath, "rb");
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz > 0 && sz < 1024 * 1024) {
+            char *raw = (char *)malloc((size_t)sz + 1);
+            char *crlf = (char *)malloc((size_t)sz * 2 + 1);
+            if (raw && crlf) {
+                size_t nr = fread(raw, 1, (size_t)sz, fp);
+                raw[nr] = '\0';
+                size_t o = 0;
+                for (size_t k = 0; k < nr; k++) {
+                    if (raw[k] == '\r') continue;
+                    if (raw[k] == '\n') { crlf[o++] = '\r'; crlf[o++] = '\n'; }
+                    else crlf[o++] = raw[k];
+                }
+                crlf[o] = '\0';
+                int wLen = MultiByteToWideChar(CP_UTF8, 0, crlf, -1, NULL, 0);
+                wchar_t *wTxt = (wchar_t *)calloc((size_t)(wLen + 1), sizeof(wchar_t));
+                if (wTxt) {
+                    MultiByteToWideChar(CP_UTF8, 0, crlf, -1, wTxt, wLen);
+                    SetWindowTextW(state.hEditOverrides, wTxt);
+                    free(wTxt);
+                }
+            }
+            if (raw) free(raw);
+            if (crlf) free(crlf);
+        }
+        fclose(fp);
+    }
+
+    HWND hLblTip = CreateWindowW(L"STATIC", L"Example:  Janet Jackson => Jackson, Janet   |   The Weeknd => Weeknd",
+        WS_VISIBLE | WS_CHILD, 18, 280, 490, 18, hDlg, NULL, NULL, NULL);
+    SendMessageW(hLblTip, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+
+    HWND hLbl3 = CreateWindowW(L"STATIC", L"Lossy Transcoding & Library Re-encoding (AAC-LC .m4a)",
+        WS_VISIBLE | WS_CHILD, 18, 312, 510, 22, hDlg, NULL, NULL, NULL);
+    SendMessageW(hLbl3, WM_SETFONT, (WPARAM)state.hFontTitle, TRUE);
+
+    state.hComboTranscode = CreateWindowW(L"COMBOBOX", L"",
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        18, 338, 510, 150, hDlg, (HMENU)IDC_OPT_TRANSCODE, NULL, NULL);
+    SendMessageW(state.hComboTranscode, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+    SendMessageW(state.hComboTranscode, CB_ADDSTRING, 0, (LPARAM)L"Off - Keep Original Audio Files");
+    SendMessageW(state.hComboTranscode, CB_ADDSTRING, 0, (LPARAM)L"Auto -> AAC 256 kbps (Full Transparency Plateau)");
+    SendMessageW(state.hComboTranscode, CB_ADDSTRING, 0, (LPARAM)L"Auto -> AAC 192 kbps (Recommended: Blind-Test Sweet Spot)");
+    SendMessageW(state.hComboTranscode, CB_ADDSTRING, 0, (LPARAM)L"Auto -> AAC 160 kbps (Near-Transparent Space Saver)");
+    SendMessageW(state.hComboTranscode, CB_ADDSTRING, 0, (LPARAM)L"Auto -> AAC 128 kbps (Compact Size, Good Quality)");
+    SendMessageW(state.hComboTranscode, CB_SETCURSEL, (WPARAM)g_transcodeMode, 0);
+
+    HWND hLblTxTip = CreateWindowW(L"STATIC", L"Blind ABX sweet spot: 160-192 kbps AAC (~256k = total transparency plateau).",
+        WS_VISIBLE | WS_CHILD, 18, 368, 510, 18, hDlg, NULL, NULL, NULL);
+    SendMessageW(hLblTxTip, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+
+    state.hBtnApplyNow = CreateWindowW(L"BUTTON", L"Apply Sort to iPhone",
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+        18, 412, 158, 32, hDlg, (HMENU)IDC_OPT_APPLYSORT, NULL, NULL);
+    SendMessageW(state.hBtnApplyNow, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+
+    state.hBtnReencodeLib = CreateWindowW(L"BUTTON", L"Re-encode Library...",
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+        182, 412, 158, 32, hDlg, (HMENU)IDC_OPT_REENCODE, NULL, NULL);
+    SendMessageW(state.hBtnReencodeLib, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+
+    if (!g_deviceConnected || !g_currentDeviceId || g_isSyncing) {
+        EnableWindow(state.hBtnApplyNow, FALSE);
+        EnableWindow(state.hBtnReencodeLib, FALSE);
+    }
+
+    HWND hBtnSave = CreateWindowW(L"BUTTON", L"Save",
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        362, 412, 80, 32, hDlg, (HMENU)IDOK, NULL, NULL);
+    SendMessageW(hBtnSave, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+
+    HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancel",
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+        448, 412, 80, 32, hDlg, (HMENU)IDCANCEL, NULL, NULL);
+    SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)state.hFontBody, TRUE);
+
+    EnableWindow(g_hMainWnd, FALSE);
+    MSG msg;
+    while (!state.done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (!IsDialogMessageW(hDlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g_hMainWnd, TRUE);
+    SetForegroundWindow(g_hMainWnd);
+
+    DeleteObject(state.hFontTitle);
+    DeleteObject(state.hFontBody);
+    DeleteObject(state.hFontMono);
+
+    if (state.resultAction == 1) {
+        swprintf(g_statusText, 256, L"Settings saved (%d custom sort override rules).", g_sortOverrideCount);
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
+    } else if (state.resultAction == 2) {
+        CreateThread(NULL, 0, ApplySortRegimeWorker, NULL, 0, NULL);
+    } else if (state.resultAction == 3) {
+        OnReencodeLibraryClicked(0);
     }
 }
 
@@ -3307,10 +5625,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             775, 11, 85, 30, hWnd, (HMENU)IDC_BTN_REPAIRLIB, NULL, NULL);
         SubclassModernButton(g_hBtnRepairLib);
 
+        g_hBtnOptions = CreateWindowW(L"BUTTON", L"⚙ Settings",
+            WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
+            866, 11, 86, 30, hWnd, (HMENU)IDC_BTN_OPTIONS, NULL, NULL);
+        SubclassModernButton(g_hBtnOptions);
+
         // Instant Filter Search Box
         g_hSearchEdit = CreateWindowExW(0, L"EDIT", L"",
             WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL,
-            870, 14, 180, 22, hWnd, (HMENU)IDC_EDIT_SEARCH, NULL, NULL);
+            960, 14, 150, 22, hWnd, (HMENU)IDC_EDIT_SEARCH, NULL, NULL);
         SendMessageW(g_hSearchEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(g_hSearchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search tracks (Ctrl+F)...");
         s_oldEditProc = (WNDPROC)SetWindowLongPtrW(g_hSearchEdit, GWLP_WNDPROC, (LONG_PTR)SearchEditSubclass);
@@ -3395,7 +5718,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO*)lParam;
-        mmi->ptMinTrackSize.x = 980;
+        mmi->ptMinTrackSize.x = 1040;
         mmi->ptMinTrackSize.y = 540;
         return 0;
     }
@@ -3410,28 +5733,32 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int btnY = 11;
         int btnH = 30;
 
-        int searchW = width > 1100 ? 200 : 160;
+        int searchW = width > 1180 ? 190 : 150;
         int searchX = right - searchW;
         MoveWindow(g_hSearchEdit, searchX + 26, btnY + 5, searchW - 34, 20, TRUE);
-        right -= (searchW + 12);
+        right -= (searchW + 10);
 
-        int refreshW = 85;
+        int optionsW = 86;
+        if (g_hBtnOptions) MoveWindow(g_hBtnOptions, right - optionsW, btnY, optionsW, btnH, TRUE);
+        right -= (optionsW + 6);
+
+        int refreshW = 80;
         MoveWindow(g_hBtnRefresh, right - refreshW, btnY, refreshW, btnH, TRUE);
-        right -= (refreshW + 8);
+        right -= (refreshW + 6);
 
-        int repairW = 85;
+        int repairW = 78;
         if (g_hBtnRepairLib) MoveWindow(g_hBtnRepairLib, right - repairW, btnY, repairW, btnH, TRUE);
-        right -= (repairW + 8);
+        right -= (repairW + 6);
 
-        int exportW = 90;
+        int exportW = 82;
         MoveWindow(g_hBtnExport, right - exportW, btnY, exportW, btnH, TRUE);
-        right -= (exportW + 8);
+        right -= (exportW + 6);
 
-        int addW = 100;
+        int addW = 95;
         MoveWindow(g_hBtnAddTracks, right - addW, btnY, addW, btnH, TRUE);
-        right -= (addW + 8);
+        right -= (addW + 6);
 
-        int pushW = 135;
+        int pushW = 130;
         MoveWindow(g_hBtnPushAlbum, right - pushW, btnY - 1, pushW, btnH + 2, TRUE);
 
         // Sidebar & Main ListView
@@ -3568,6 +5895,26 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                              RGB(35, 42, 55), RGB(160, 168, 180),
                              RGB(255, 255, 255), 7, hBtnFontSemi);
             break;
+        case IDC_BTN_REPAIRLIB:
+            DrawGlossyButton(dis, isHov, L"🔧 Repair",
+                             RGB(255, 255, 255), RGB(242, 245, 250),
+                             RGB(255, 255, 255), RGB(234, 239, 248),
+                             RGB(226, 232, 242), RGB(235, 240, 248),
+                             RGB(245, 246, 248), RGB(238, 240, 244),
+                             RGB(208, 214, 224), RGB(165, 185, 220),
+                             RGB(35, 42, 55), RGB(160, 168, 180),
+                             RGB(255, 255, 255), 7, hBtnFontSemi);
+            break;
+        case IDC_BTN_OPTIONS:
+            DrawGlossyButton(dis, isHov, L"⚙ Settings",
+                             RGB(255, 255, 255), RGB(242, 245, 250),
+                             RGB(255, 255, 255), RGB(234, 239, 248),
+                             RGB(226, 232, 242), RGB(235, 240, 248),
+                             RGB(245, 246, 248), RGB(238, 240, 244),
+                             RGB(208, 214, 224), RGB(165, 185, 220),
+                             RGB(35, 42, 55), RGB(160, 168, 180),
+                             RGB(255, 255, 255), 7, hBtnFontSemi);
+            break;
         case IDC_BTN_SYNCQUEUE:
             DrawGlossyButton(dis, isHov, L"⚡ Sync Queue",
                              RGB(0, 122, 255), RGB(0, 95, 205),
@@ -3637,6 +5984,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         }
         case IDC_BTN_REPAIRLIB: OnRepairLibraryClicked(); break;
+        case IDC_BTN_OPTIONS:   ShowOptionsDialog(); break;
         case IDC_BTN_SYNCQUEUE: CreateThread(NULL, 0, SyncQueueWorker, NULL, 0, NULL); break;
         case IDC_BTN_REMOVE: {
             if (g_activeView != VIEW_TRANSFER_QUEUE) break;
@@ -3688,6 +6036,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessageW(hWnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_REFRESH, 0), 0);
             break;
         }
+        case IDM_DELETE_DEVICE: {
+            OnDeleteDeviceTracksClicked();
+            break;
+        }
+        case IDM_REENCODE_DEVICE: {
+            OnReencodeLibraryClicked(1);
+            break;
+        }
         }
         break;
     }
@@ -3718,6 +6074,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else {
                 if (selCount > 0) {
                     AppendMenuW(hMenu, MF_STRING, IDM_EXPORT_TRACKS, L"📥 Export Selected Tracks to PC...");
+                    AppendMenuW(hMenu, MF_STRING, IDM_REENCODE_DEVICE, L"🗜 Re-encode Selected to AAC...");
+                    AppendMenuW(hMenu, MF_STRING, IDM_DELETE_DEVICE, L"🗑 Delete Selected Tracks from iPhone\tDel");
                     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
                 }
                 AppendMenuW(hMenu, MF_STRING, IDM_COPY_INFO, L"📋 Copy Song Info\tCtrl+C");
@@ -3806,10 +6164,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else {
                 ExportSelectedTracks();
             }
+        } else if (pnmh->idFrom == IDC_LIST_MAIN && pnmh->code == LVN_COLUMNCLICK) {
+            LPNMLISTVIEW pnmv = (LPNMLISTVIEW)lParam;
+            if (g_activeView == VIEW_DEVICE_LIBRARY && g_deviceTracks && g_deviceTrackCount > 0) {
+                int col = pnmv->iSubItem;
+                if (g_libSortCol == col) g_libSortAsc = !g_libSortAsc;
+                else { g_libSortCol = col; g_libSortAsc = 1; }
+                qsort(g_deviceTracks, (size_t)g_deviceTrackCount, sizeof(DeviceTrack), CompareDeviceTracks);
+                PopulateListView();
+            }
         } else if (pnmh->idFrom == IDC_LIST_MAIN && pnmh->code == LVN_KEYDOWN) {
             LPNMLVKEYDOWN pnkd = (LPNMLVKEYDOWN)lParam;
-            if (pnkd->wVKey == VK_DELETE && g_activeView == VIEW_TRANSFER_QUEUE) {
-                SendMessageW(hWnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_REMOVE, 0), 0);
+            if (pnkd->wVKey == VK_DELETE) {
+                if (g_activeView == VIEW_TRANSFER_QUEUE) {
+                    SendMessageW(hWnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_REMOVE, 0), 0);
+                } else if (g_activeView == VIEW_DEVICE_LIBRARY) {
+                    OnDeleteDeviceTracksClicked();
+                }
             }
         } else if (pnmh->idFrom == IDC_LIST_MAIN && pnmh->code == LVN_ITEMCHANGED) {
             LPNMLISTVIEW pnmv = (LPNMLISTVIEW)lParam;
@@ -4155,6 +6526,10 @@ int InitAppleConduits() {
     pSqlFinalize = (sqlite3_finalize_t)GetProcAddress(hSql, "sqlite3_finalize");
     pSqlExec = (sqlite3_exec_t)GetProcAddress(hSql, "sqlite3_exec");
     pSqlErrMsg = (sqlite3_errmsg_t)GetProcAddress(hSql, "sqlite3_errmsg");
+    pSqlBindText = (sqlite3_bind_text_t)GetProcAddress(hSql, "sqlite3_bind_text");
+    pSqlBindInt64 = (sqlite3_bind_int64_t)GetProcAddress(hSql, "sqlite3_bind_int64");
+    pSqlBindBlob = (sqlite3_bind_blob_t)GetProcAddress(hSql, "sqlite3_bind_blob");
+    pSqlReset = (sqlite3_reset_t)GetProcAddress(hSql, "sqlite3_reset");
 
     // Initialize GDI+ once for lifetime of application
     g_hGdi = LoadLibraryA("gdiplus.dll");
@@ -4201,6 +6576,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             L"Running in limited offline mode.",
             L"Eye Choons", MB_ICONWARNING | MB_OK);
     }
+
+    LoadAppSettings();
+
+    WNDCLASSEXW wco;
+    memset(&wco, 0, sizeof(WNDCLASSEXW));
+    wco.cbSize = sizeof(WNDCLASSEXW);
+    wco.lpfnWndProc = OptionsWndProc;
+    wco.hInstance = hInstance;
+    wco.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wco.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wco.lpszClassName = L"EyeChoonsOptionsDlg";
+    RegisterClassExW(&wco);
 
     WNDCLASSEXW wca;
     memset(&wca, 0, sizeof(WNDCLASSEXW));

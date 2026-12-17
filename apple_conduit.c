@@ -26,14 +26,31 @@ static int recv_exact(SOCKET s, char *buf, int len) {
     return total;
 }
 
+static int send_exact(SOCKET s, const char *buf, int len) {
+    int total = 0;
+    while (total < len) {
+        int sent = send(s, buf + total, len - total, 0);
+        if (sent <= 0) return -1;
+        total += sent;
+    }
+    return 0;
+}
+
+static void set_socket_timeouts(SOCKET s, DWORD ms) {
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms));
+}
+
 static SOCKET usbmux_connect_port(int devId, unsigned short port) {
     ensure_winsock_init();
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    set_socket_timeouts(s, 15000);
     struct sockaddr_in sin = {0};
     sin.sin_family = AF_INET;
     sin.sin_port = htons(27015);
     sin.sin_addr.s_addr = inet_addr("127.0.0.1");
-    if (connect(s, (struct sockaddr*)&sin, sizeof(sin)) != 0) return INVALID_SOCKET;
+    if (connect(s, (struct sockaddr*)&sin, sizeof(sin)) != 0) { closesocket(s); return INVALID_SOCKET; }
 
     char connPlist[512];
     sprintf(connPlist,
@@ -47,13 +64,23 @@ static SOCKET usbmux_connect_port(int devId, unsigned short port) {
         "</dict></plist>", devId, htons(port));
     unsigned int plLen = (unsigned int)strlen(connPlist);
     unsigned int hdr[4] = { 16 + plLen, 1, 8, 2 };
-    send(s, (char*)hdr, 16, 0);
-    send(s, connPlist, plLen, 0);
+    if (send_exact(s, (char*)hdr, 16) != 0 || send_exact(s, connPlist, (int)plLen) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
 
     unsigned int rHdr[4];
-    if (recv_exact(s, (char*)rHdr, 16) != 16) { closesocket(s); return INVALID_SOCKET; }
+    if (recv_exact(s, (char*)rHdr, 16) != 16 || rHdr[0] < 16 || rHdr[0] > 65536) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
     char *resp = (char*)malloc(rHdr[0] - 16 + 1);
-    recv_exact(s, resp, rHdr[0] - 16);
+    if (!resp) { closesocket(s); return INVALID_SOCKET; }
+    if (recv_exact(s, resp, (int)(rHdr[0] - 16)) != (int)(rHdr[0] - 16)) {
+        free(resp);
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
     resp[rHdr[0] - 16] = 0;
     int num = -1;
     char *pNum = strstr(resp, "<key>Number</key>");
@@ -66,19 +93,21 @@ static SOCKET usbmux_connect_port(int devId, unsigned short port) {
     return s;
 }
 
-static void send_lockdown_plist(SOCKET s, const char *xml) {
+static int send_lockdown_plist(SOCKET s, const char *xml) {
     unsigned int len = (unsigned int)strlen(xml);
     unsigned int beLen = htonl(len);
-    send(s, (char*)&beLen, 4, 0);
-    send(s, xml, len, 0);
+    if (send_exact(s, (char*)&beLen, 4) != 0) return -1;
+    return send_exact(s, xml, (int)len);
 }
 
 static char *recv_lockdown_plist(SOCKET s) {
     unsigned int beLen = 0;
     if (recv_exact(s, (char*)&beLen, 4) != 4) return NULL;
     unsigned int len = ntohl(beLen);
+    if (len == 0 || len > 1048576) return NULL;
     char *buf = (char*)malloc(len + 1);
-    if (recv_exact(s, buf, len) != (int)len) { free(buf); return NULL; }
+    if (!buf) return NULL;
+    if (recv_exact(s, buf, (int)len) != (int)len) { free(buf); return NULL; }
     buf[len] = 0;
     return buf;
 }
@@ -281,43 +310,58 @@ int Apple_StartSession(AppleSession *sess, int devId, const char *udid) {
 
     // Certificate
     char *pCert = strstr(pairBuf, "<key>HostCertificate</key>");
-    if (!pCert) { free(pairBuf); return 0; }
-    char *pCertData = strstr(pCert, "<data>") + 6;
-    char *pCertEnd = strstr(pCertData, "</data>");
+    char *pCertData = pCert ? strstr(pCert, "<data>") : NULL;
+    char *pCertEnd = pCertData ? strstr(pCertData + 6, "</data>") : NULL;
+    if (!pCertData || !pCertEnd) { free(pairBuf); return 0; }
+    pCertData += 6;
     *pCertEnd = 0;
     DWORD certPemLen = 0;
     CryptStringToBinaryA(pCertData, (DWORD)strlen(pCertData), CRYPT_STRING_BASE64, NULL, &certPemLen, NULL, NULL);
-    BYTE *certPem = (BYTE*)malloc(certPemLen);
+    BYTE *certPem = (BYTE*)malloc(certPemLen + 1);
+    if (!certPem) { free(pairBuf); return 0; }
     CryptStringToBinaryA(pCertData, (DWORD)strlen(pCertData), CRYPT_STRING_BASE64, certPem, &certPemLen, NULL, NULL);
     *pCertEnd = '<';
     DWORD certDerLen = 0;
     CryptStringToBinaryA((char*)certPem, certPemLen, CRYPT_STRING_BASE64HEADER, NULL, &certDerLen, NULL, NULL);
-    BYTE *certDer = (BYTE*)malloc(certDerLen);
+    BYTE *certDer = (BYTE*)malloc(certDerLen + 1);
+    if (!certDer) { free(certPem); free(pairBuf); return 0; }
     CryptStringToBinaryA((char*)certPem, certPemLen, CRYPT_STRING_BASE64HEADER, certDer, &certDerLen, NULL, NULL);
     PCCERT_CONTEXT pCertContext = CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, certDer, certDerLen);
+    if (!pCertContext) { free(certDer); free(certPem); free(pairBuf); return 0; }
 
     // Key
     char *pKey = strstr(pairBuf, "<key>HostPrivateKey</key>");
-    if (!pKey) { free(pairBuf); free(certPem); free(certDer); return 0; }
-    char *pKeyData = strstr(pKey, "<data>") + 6;
-    char *pKeyEnd = strstr(pKeyData, "</data>");
+    char *pKeyData = pKey ? strstr(pKey, "<data>") : NULL;
+    char *pKeyEnd = pKeyData ? strstr(pKeyData + 6, "</data>") : NULL;
+    if (!pKeyData || !pKeyEnd) { CertFreeCertificateContext(pCertContext); free(pairBuf); free(certPem); free(certDer); return 0; }
+    pKeyData += 6;
     *pKeyEnd = 0;
     DWORD keyPemLen = 0;
     CryptStringToBinaryA(pKeyData, (DWORD)strlen(pKeyData), CRYPT_STRING_BASE64, NULL, &keyPemLen, NULL, NULL);
-    BYTE *keyPem = (BYTE*)malloc(keyPemLen);
+    BYTE *keyPem = (BYTE*)malloc(keyPemLen + 1);
+    if (!keyPem) { CertFreeCertificateContext(pCertContext); free(pairBuf); free(certPem); free(certDer); return 0; }
     CryptStringToBinaryA(pKeyData, (DWORD)strlen(pKeyData), CRYPT_STRING_BASE64, keyPem, &keyPemLen, NULL, NULL);
     *pKeyEnd = '<';
     DWORD keyDerLen = 0;
     CryptStringToBinaryA((char*)keyPem, keyPemLen, CRYPT_STRING_BASE64HEADER, NULL, &keyDerLen, NULL, NULL);
-    BYTE *keyDer = (BYTE*)malloc(keyDerLen);
+    BYTE *keyDer = (BYTE*)malloc(keyDerLen + 1);
+    if (!keyDer) { CertFreeCertificateContext(pCertContext); free(keyPem); free(pairBuf); free(certPem); free(certDer); return 0; }
     CryptStringToBinaryA((char*)keyPem, keyPemLen, CRYPT_STRING_BASE64HEADER, keyDer, &keyDerLen, NULL, NULL);
 
     PCRYPT_PRIVATE_KEY_INFO pKeyInfo = NULL;
     DWORD keyInfoLen = 0;
     BYTE *pRawRsa = NULL;
     DWORD rawRsaLen = 0;
-    CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS_PRIVATE_KEY_INFO, keyDer, keyDerLen, CRYPT_DECODE_ALLOC_FLAG, NULL, &pKeyInfo, &keyInfoLen);
-    CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS_RSA_PRIVATE_KEY, pKeyInfo->PrivateKey.pbData, pKeyInfo->PrivateKey.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &pRawRsa, &rawRsaLen);
+    if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS_PRIVATE_KEY_INFO, keyDer, keyDerLen, CRYPT_DECODE_ALLOC_FLAG, NULL, &pKeyInfo, &keyInfoLen) ||
+        !pKeyInfo ||
+        !CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS_RSA_PRIVATE_KEY, pKeyInfo->PrivateKey.pbData, pKeyInfo->PrivateKey.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &pRawRsa, &rawRsaLen) ||
+        !pRawRsa) {
+        if (pRawRsa) LocalFree(pRawRsa);
+        if (pKeyInfo) LocalFree(pKeyInfo);
+        CertFreeCertificateContext(pCertContext);
+        free(keyDer); free(keyPem); free(certDer); free(certPem); free(pairBuf);
+        return 0;
+    }
 
     HCRYPTPROV hProv = 0;
     CryptAcquireContextW(&hProv, L"EyeChoonsKeyContainer", MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET);
@@ -515,6 +559,25 @@ int Apple_PostNotification(AppleSession *sess, const char *notificationName) {
     return 1;
 }
 
+static int afc_drain_and_check_status(SOCKET sAfc, unsigned long long *resHdr) {
+    unsigned long long statusVal = 0;
+    if (resHdr[1] > 40) {
+        unsigned long long rem = resHdr[1] - 40;
+        if (rem >= 8) {
+            if (recv_exact(sAfc, (char*)&statusVal, 8) != 8) return -1;
+            rem -= 8;
+        }
+        char dump[64];
+        while (rem > 0) {
+            int chk = (rem > 64) ? 64 : (int)rem;
+            if (recv_exact(sAfc, dump, chk) != chk) return -1;
+            rem -= (unsigned long long)chk;
+        }
+    }
+    if (resHdr[4] == 0x01 && statusVal != 0) return -1;
+    return 0;
+}
+
 int Apple_AfcOpenFile(AppleSession *sess, const char *remotePath, unsigned long long mode, unsigned long long *outHandle) {
     if (!sess || sess->sAfc == INVALID_SOCKET || !remotePath || !outHandle) return -1;
     *outHandle = 0;
@@ -522,6 +585,7 @@ int Apple_AfcOpenFile(AppleSession *sess, const char *remotePath, unsigned long 
     int pathLen = (int)strlen(remotePath) + 1;
     int argsLen = 8 + pathLen;
     char *args = (char*)malloc(argsLen);
+    if (!args) return -1;
     memcpy(args, &mode, 8);
     memcpy(args + 8, remotePath, pathLen);
 
@@ -532,27 +596,21 @@ int Apple_AfcOpenFile(AppleSession *sess, const char *remotePath, unsigned long 
     afcHdr[3] = sess->afcSeq++;
     afcHdr[4] = 0x0D; // AFC_OP_FILE_OPEN
 
-    send(sess->sAfc, (char*)afcHdr, 40, 0);
-    send(sess->sAfc, args, argsLen, 0);
+    int sendErr = (send_exact(sess->sAfc, (char*)afcHdr, 40) != 0 || send_exact(sess->sAfc, args, argsLen) != 0);
     free(args);
+    if (sendErr) return -1;
 
     unsigned long long resHdr[5];
     if (recv_exact(sess->sAfc, (char*)resHdr, 40) != 40) return -1;
     if (resHdr[4] != 0x0E) {
-        if (resHdr[1] > 40) {
-            char dump[64];
-            int toDump = (int)(resHdr[1] - 40);
-            while (toDump > 0) {
-                int chk = (toDump > 64) ? 64 : toDump;
-                recv_exact(sess->sAfc, dump, chk);
-                toDump -= chk;
-            }
-        }
+        afc_drain_and_check_status(sess->sAfc, resHdr);
         return -1;
     }
 
     unsigned long long handle = 0;
-    recv_exact(sess->sAfc, (char*)&handle, (int)(resHdr[1] - 40));
+    int hBytes = (int)(resHdr[1] - 40);
+    if (hBytes > (int)sizeof(handle)) hBytes = (int)sizeof(handle);
+    if (hBytes > 0 && recv_exact(sess->sAfc, (char*)&handle, hBytes) != hBytes) return -1;
     *outHandle = handle;
     return (handle > 0) ? 0 : -1;
 }
@@ -569,27 +627,18 @@ int Apple_AfcReadFile(AppleSession *sess, unsigned long long handle, void *buffe
     afcHdr[3] = sess->afcSeq++;
     afcHdr[4] = 0x0F; // AFC_OP_READ
 
-    send(sess->sAfc, (char*)afcHdr, 40, 0);
-    send(sess->sAfc, (char*)readArgs, 16, 0);
+    if (send_exact(sess->sAfc, (char*)afcHdr, 40) != 0 || send_exact(sess->sAfc, (char*)readArgs, 16) != 0) return -1;
 
     unsigned long long resHdr[5];
     if (recv_exact(sess->sAfc, (char*)resHdr, 40) != 40) return -1;
     if (resHdr[4] != 0x02) {
-        if (resHdr[1] > 40) {
-            char dump[64];
-            int toDump = (int)(resHdr[1] - 40);
-            while (toDump > 0) {
-                int chk = (toDump > 64) ? 64 : toDump;
-                recv_exact(sess->sAfc, dump, chk);
-                toDump -= chk;
-            }
-        }
+        afc_drain_and_check_status(sess->sAfc, resHdr);
         return -1;
     }
 
     int dataLen = (int)(resHdr[1] - 40);
     if (dataLen > 0) {
-        recv_exact(sess->sAfc, (char*)buffer, dataLen);
+        if (recv_exact(sess->sAfc, (char*)buffer, dataLen) != dataLen) return -1;
     }
     *outRead = (unsigned long long)dataLen;
     return 0;
@@ -610,16 +659,15 @@ int Apple_AfcWriteFile(AppleSession *sess, unsigned long long handle, const void
         afcHdr[3] = sess->afcSeq++;
         afcHdr[4] = 0x10; // AFC_OP_WRITE
 
-        send(sess->sAfc, (char*)afcHdr, 40, 0);
-        send(sess->sAfc, (char*)&handle, 8, 0);
-        send(sess->sAfc, pData, (int)chunk, 0);
+        if (send_exact(sess->sAfc, (char*)afcHdr, 40) != 0 ||
+            send_exact(sess->sAfc, (char*)&handle, 8) != 0 ||
+            send_exact(sess->sAfc, pData, (int)chunk) != 0) {
+            return -1;
+        }
 
         unsigned long long resHdr[5];
         if (recv_exact(sess->sAfc, (char*)resHdr, 40) != 40) return -1;
-        if (resHdr[1] > 40) {
-            char dump[16];
-            recv_exact(sess->sAfc, dump, (int)(resHdr[1] - 40));
-        }
+        if (afc_drain_and_check_status(sess->sAfc, resHdr) != 0) return -1;
         pData += chunk;
         rem -= chunk;
     }
@@ -636,16 +684,11 @@ int Apple_AfcCloseFile(AppleSession *sess, unsigned long long handle) {
     afcHdr[3] = sess->afcSeq++;
     afcHdr[4] = 0x14; // AFC_OP_FILE_CLOSE
 
-    send(sess->sAfc, (char*)afcHdr, 40, 0);
-    send(sess->sAfc, (char*)&handle, 8, 0);
+    if (send_exact(sess->sAfc, (char*)afcHdr, 40) != 0 || send_exact(sess->sAfc, (char*)&handle, 8) != 0) return -1;
 
     unsigned long long resHdr[5];
     if (recv_exact(sess->sAfc, (char*)resHdr, 40) != 40) return -1;
-    if (resHdr[1] > 40) {
-        char dump[16];
-        recv_exact(sess->sAfc, dump, (int)(resHdr[1] - 40));
-    }
-    return 0;
+    return afc_drain_and_check_status(sess->sAfc, resHdr);
 }
 
 int Apple_AfcMakeDir(AppleSession *sess, const char *remoteDir) {
@@ -659,16 +702,11 @@ int Apple_AfcMakeDir(AppleSession *sess, const char *remoteDir) {
     afcHdr[3] = sess->afcSeq++;
     afcHdr[4] = 0x09; // AFC_OP_MAKE_DIR
 
-    send(sess->sAfc, (char*)afcHdr, 40, 0);
-    send(sess->sAfc, remoteDir, dirLen, 0);
+    if (send_exact(sess->sAfc, (char*)afcHdr, 40) != 0 || send_exact(sess->sAfc, remoteDir, dirLen) != 0) return -1;
 
     unsigned long long resHdr[5];
     if (recv_exact(sess->sAfc, (char*)resHdr, 40) != 40) return -1;
-    if (resHdr[1] > 40) {
-        char dump[16];
-        recv_exact(sess->sAfc, dump, (int)(resHdr[1] - 40));
-    }
-    return 0;
+    return afc_drain_and_check_status(sess->sAfc, resHdr);
 }
 
 int Apple_AfcRemovePath(AppleSession *sess, const char *remotePath) {
@@ -682,14 +720,9 @@ int Apple_AfcRemovePath(AppleSession *sess, const char *remotePath) {
     afcHdr[3] = sess->afcSeq++;
     afcHdr[4] = 0x08; // AFC_OP_REMOVE_PATH
 
-    send(sess->sAfc, (char*)afcHdr, 40, 0);
-    send(sess->sAfc, remotePath, pathLen, 0);
+    if (send_exact(sess->sAfc, (char*)afcHdr, 40) != 0 || send_exact(sess->sAfc, remotePath, pathLen) != 0) return -1;
 
     unsigned long long resHdr[5];
     if (recv_exact(sess->sAfc, (char*)resHdr, 40) != 40) return -1;
-    if (resHdr[1] > 40) {
-        char dump[16];
-        recv_exact(sess->sAfc, dump, (int)(resHdr[1] - 40));
-    }
-    return 0;
+    return afc_drain_and_check_status(sess->sAfc, resHdr);
 }

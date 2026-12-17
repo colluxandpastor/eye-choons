@@ -14,7 +14,7 @@ if %ERRORLEVEL% EQU 0 (
 )
 
 echo Compiling Eye Choons - iPhone Music Manager in pure C (Zero Apple DLLs)...
-"%GCC%" -O2 -mwindows -o EyeChoons.exe main.c apple_conduit.c -lcomctl32 -lsetupapi -lws2_32 -lole32 -lshell32 -lgdi32 -lcomdlg32 -lmsimg32 -lsecur32 -lcrypt32
+"%GCC%" -O2 -mwindows -o EyeChoons.exe main.c apple_conduit.c -lcomctl32 -lsetupapi -lws2_32 -lole32 -lshell32 -lgdi32 -lcomdlg32 -lmsimg32 -lsecur32 -lcrypt32 -lmfplat -lmfreadwrite -lmfuuid
 if %ERRORLEVEL% EQU 0 (
     echo [OK] Successfully built EyeChoons.exe
 ) else (
