@@ -2047,16 +2047,18 @@ static int ShouldReencodeDeviceTrack(const char *location, int audioFormat, long
     return (estKbps > (long long)lossyThresholdKbps) ? 1 : 0;
 }
 
-// Native Windows Media Foundation AAC-LC transcoder (src -> temp .m4a)
-static int MFTranscodeToM4A(const wchar_t *srcPath, const wchar_t *dstPath, UINT32 targetBitrateBps) {
-    HRESULT hrCo = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    int didCoInit = SUCCEEDED(hrCo);
-    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-    if (FAILED(hr)) {
-        if (didCoInit) CoUninitialize();
-        return 0;
-    }
+static int GetOptimalTranscodeWorkers(int totalItems) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+    if (n < 2) n = 2;
+    if (n > 8) n = 8;
+    if (totalItems > 0 && n > totalItems) n = totalItems;
+    return n;
+}
 
+// Native Windows Media Foundation AAC-LC transcoder core (requires COM + MFStartup active on thread)
+static int MFTranscodeToM4ACore(const wchar_t *srcPath, const wchar_t *dstPath, UINT32 targetBitrateBps) {
     IMFSourceReader *pReader = NULL;
     IMFSinkWriter *pWriter = NULL;
     IMFMediaType *pPcmReq = NULL;
@@ -2064,7 +2066,7 @@ static int MFTranscodeToM4A(const wchar_t *srcPath, const wchar_t *dstPath, UINT
     IMFMediaType *pOutType = NULL;
     DWORD streamIdx = 0;
 
-    hr = MFCreateSourceReaderFromURL(srcPath, NULL, &pReader);
+    HRESULT hr = MFCreateSourceReaderFromURL(srcPath, NULL, &pReader);
     if (FAILED(hr)) goto cleanup;
 
     hr = IMFSourceReader_SetStreamSelection(pReader, MF_SOURCE_READER_ALL_STREAMS, FALSE);
@@ -2139,9 +2141,22 @@ cleanup:
     if (pPcmReq) IMFMediaType_Release(pPcmReq);
     if (pWriter) IMFSinkWriter_Release(pWriter);
     if (pReader) IMFSourceReader_Release(pReader);
+    return SUCCEEDED(hr);
+}
+
+// Standalone one-shot wrapper for MFTranscodeToM4ACore
+static int MFTranscodeToM4A(const wchar_t *srcPath, const wchar_t *dstPath, UINT32 targetBitrateBps) {
+    HRESULT hrCo = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int didCoInit = SUCCEEDED(hrCo);
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(hr)) {
+        if (didCoInit) CoUninitialize();
+        return 0;
+    }
+    int ok = MFTranscodeToM4ACore(srcPath, dstPath, targetBitrateBps);
     MFShutdown();
     if (didCoInit) CoUninitialize();
-    return SUCCEEDED(hr);
+    return ok;
 }
 
 // Compute default sort string honoring active g_sortRegime & custom overrides
@@ -3265,6 +3280,113 @@ static void EscapeSqlQuotes(const char *in, char *out, int maxLen) {
     out[o] = '\0';
 }
 
+#define SYNC_TX_NONE        0
+#define SYNC_TX_QUEUED      1
+#define SYNC_TX_TRANSCODING 2
+#define SYNC_TX_READY       3
+#define SYNC_TX_FALLBACK    4
+#define SYNC_TX_CONSUMED    5
+
+typedef struct {
+    volatile LONG state;
+    wchar_t tempM4aPath[MAX_PATH];
+    long txSize;
+    int txKbps;
+} SyncTxSlot;
+
+typedef struct {
+    SyncTxSlot *slots;
+    int count;
+    int currentUploadIdx;
+    int abortFlag;
+    int activeWorkers;
+    wchar_t tempDirW[MAX_PATH];
+    DWORD procId;
+    CRITICAL_SECTION cs;
+} SyncTxPool;
+
+static DWORD WINAPI SyncTxWorkerThread(LPVOID param) {
+    SyncTxPool *pool = (SyncTxPool *)param;
+    if (!pool) return 0;
+
+    HRESULT hrCo = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int didCoInit = SUCCEEDED(hrCo);
+    HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    int didMf = SUCCEEDED(hrMf);
+
+    while (didMf) {
+        int claimIdx = -1;
+        int waitBackpressure = 0;
+
+        EnterCriticalSection(&pool->cs);
+        if (pool->abortFlag) {
+            LeaveCriticalSection(&pool->cs);
+            break;
+        }
+        int startIdx = pool->currentUploadIdx;
+        if (startIdx < 0) startIdx = 0;
+
+        int readyAhead = 0;
+        for (int j = startIdx; j < pool->count; j++) {
+            LONG st = pool->slots[j].state;
+            if (st == SYNC_TX_READY) readyAhead++;
+        }
+
+        if (readyAhead >= 24 && pool->slots[startIdx].state != SYNC_TX_QUEUED) {
+            waitBackpressure = 1;
+        } else {
+            for (int j = startIdx; j < pool->count; j++) {
+                if (pool->slots[j].state == SYNC_TX_QUEUED) {
+                    pool->slots[j].state = SYNC_TX_TRANSCODING;
+                    claimIdx = j;
+                    break;
+                }
+            }
+        }
+        LeaveCriticalSection(&pool->cs);
+
+        if (waitBackpressure) {
+            Sleep(15);
+            continue;
+        }
+        if (claimIdx < 0) break;
+
+        wchar_t outPath[MAX_PATH] = {0};
+        swprintf(outPath, MAX_PATH, L"%lsEyeChoons_tx_%lu_%d.m4a", pool->tempDirW, pool->procId, claimIdx);
+        DeleteFileW(outPath);
+
+        int ok = MFTranscodeToM4ACore(g_queue[claimIdx].filePath, outPath, (UINT32)(pool->slots[claimIdx].txKbps * 1000));
+        long validSize = 0;
+        if (ok) {
+            WIN32_FILE_ATTRIBUTE_DATA fad;
+            if (GetFileAttributesExW(outPath, GetFileExInfoStandard, &fad)) {
+                unsigned long long sz = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+                if (sz > 1024 && sz < 0x7FFFFFFFULL) validSize = (long)sz;
+            }
+        }
+
+        EnterCriticalSection(&pool->cs);
+        if (validSize > 0) {
+            wcsncpy(pool->slots[claimIdx].tempM4aPath, outPath, MAX_PATH - 1);
+            pool->slots[claimIdx].tempM4aPath[MAX_PATH - 1] = L'\0';
+            pool->slots[claimIdx].txSize = validSize;
+            pool->slots[claimIdx].state = SYNC_TX_READY;
+        } else {
+            DeleteFileW(outPath);
+            pool->slots[claimIdx].state = SYNC_TX_FALLBACK;
+        }
+        LeaveCriticalSection(&pool->cs);
+    }
+
+    EnterCriticalSection(&pool->cs);
+    pool->activeWorkers--;
+    LeaveCriticalSection(&pool->cs);
+
+    if (didMf) MFShutdown();
+    if (didCoInit) CoUninitialize();
+    return 0;
+}
+
 // True Direct Sync Engine (Strict iTunes MediaLibrary Spec)
 DWORD WINAPI SyncQueueWorker(LPVOID param) {
     (void)param;
@@ -3411,9 +3533,55 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
     int errorCount = 0;
     srand((unsigned int)time(NULL));
 
+    // Start multi-core AAC pre-transcoding worker pool if any queued tracks need transcoding
+    SyncTxSlot *txSlots = (SyncTxSlot *)calloc((size_t)(g_queueCount > 0 ? g_queueCount : 1), sizeof(SyncTxSlot));
+    SyncTxPool txPool;
+    memset(&txPool, 0, sizeof(txPool));
+    HANDLE hTxWorkers[8] = {0};
+    int nTxWorkers = 0;
+    int txQueuedTotal = 0;
+
+    if (txSlots) {
+        for (int i = 0; i < g_queueCount; ++i) {
+            QueueTrack *qt = &g_queue[i];
+            if (qt->isDuplicate || qt->status == STATUS_SYNCED) continue;
+            int kbps = 0;
+            if (ShouldTranscodeTrack(qt, &kbps)) {
+                txSlots[i].state = SYNC_TX_QUEUED;
+                txSlots[i].txKbps = kbps;
+                txQueuedTotal++;
+            }
+        }
+        if (txQueuedTotal > 0) {
+            txPool.slots = txSlots;
+            txPool.count = g_queueCount;
+            txPool.procId = GetCurrentProcessId();
+            GetTempPathW(MAX_PATH, txPool.tempDirW);
+            InitializeCriticalSection(&txPool.cs);
+            int wantWorkers = GetOptimalTranscodeWorkers(txQueuedTotal);
+            txPool.activeWorkers = wantWorkers;
+            for (int w = 0; w < wantWorkers; w++) {
+                hTxWorkers[nTxWorkers] = CreateThread(NULL, 0, SyncTxWorkerThread, &txPool, 0, NULL);
+                if (hTxWorkers[nTxWorkers]) {
+                    nTxWorkers++;
+                } else {
+                    EnterCriticalSection(&txPool.cs);
+                    txPool.activeWorkers--;
+                    LeaveCriticalSection(&txPool.cs);
+                }
+            }
+        }
+    }
+
     for (int i = 0; i < g_queueCount; ++i) {
         QueueTrack *t = &g_queue[i];
         if (t->isDuplicate || t->status == STATUS_SYNCED) continue;
+
+        if (txQueuedTotal > 0) {
+            EnterCriticalSection(&txPool.cs);
+            txPool.currentUploadIdx = i;
+            LeaveCriticalSection(&txPool.cs);
+        }
 
         t->status = STATUS_SYNCING;
         attemptCount++;
@@ -3443,40 +3611,52 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         wchar_t wTempTx[MAX_PATH] = {0};
         int didTranscode = 0;
 
-        int txKbps = 0;
-        if (ShouldTranscodeTrack(t, &txKbps)) {
-            swprintf(g_statusText, 256, L"🔄 Transcoding AAC %dk (%d of %d): %ls - %ls", txKbps, attemptCount, toSyncCount, t->artist, t->title);
-            InvalidateRect(g_hMainWnd, &rcBottom, FALSE);
-            UpdateWindow(g_hMainWnd);
-            if (g_activeView == VIEW_TRANSFER_QUEUE) {
-                ListView_SetItemText(g_hListView, i, 1, L"🔄 Transcoding...");
-            }
-            wchar_t tempDirW[MAX_PATH] = {0};
-            GetTempPathW(MAX_PATH, tempDirW);
-            swprintf(wTempTx, MAX_PATH, L"%lsEyeChoons_tx_%lu_%d.m4a", tempDirW, GetCurrentProcessId(), i);
-            if (MFTranscodeToM4A(t->filePath, wTempTx, (UINT32)(txKbps * 1000)) != 0) {
-                WIN32_FILE_ATTRIBUTE_DATA fad;
-                if (GetFileAttributesExW(wTempTx, GetFileExInfoStandard, &fad)) {
-                    unsigned long long sz = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-                    if (sz > 1024 && sz < 0x7FFFFFFFULL) {
-                        wcsncpy(uploadSrcPath, wTempTx, MAX_PATH - 1);
-                        uploadSrcPath[MAX_PATH - 1] = L'\0';
-                        extStr = ".m4a";
-                        actualIsMp4 = 1;
-                        actualFileSize = (long)sz;
-                        actualBitRate = txKbps;
-                        didTranscode = 1;
+        if (txSlots && txSlots[i].state != SYNC_TX_NONE) {
+            int announcedWait = 0;
+            while (1) {
+                EnterCriticalSection(&txPool.cs);
+                LONG st = txSlots[i].state;
+                int activeW = txPool.activeWorkers;
+                LeaveCriticalSection(&txPool.cs);
+
+                if (st == SYNC_TX_READY || st == SYNC_TX_FALLBACK || activeW <= 0) break;
+
+                if (!announcedWait) {
+                    announcedWait = 1;
+                    swprintf(g_statusText, 256, L"🔄 Parallel AAC %dk (%dx workers) %d/%d: %ls - %ls",
+                             txSlots[i].txKbps, nTxWorkers > 0 ? nTxWorkers : 1, attemptCount, toSyncCount, t->artist, t->title);
+                    InvalidateRect(g_hMainWnd, &rcBottom, FALSE);
+                    UpdateWindow(g_hMainWnd);
+                    if (g_activeView == VIEW_TRANSFER_QUEUE) {
+                        ListView_SetItemText(g_hListView, i, 1, L"🔄 Transcoding...");
                     }
                 }
+                Sleep(15);
             }
-            if (!didTranscode) {
-                DeleteFileW(wTempTx);
+
+            EnterCriticalSection(&txPool.cs);
+            LONG finalSt = txSlots[i].state;
+            if (finalSt == SYNC_TX_READY) {
+                wcsncpy(wTempTx, txSlots[i].tempM4aPath, MAX_PATH - 1);
+                wTempTx[MAX_PATH - 1] = L'\0';
+                wcsncpy(uploadSrcPath, wTempTx, MAX_PATH - 1);
+                uploadSrcPath[MAX_PATH - 1] = L'\0';
+                extStr = ".m4a";
+                actualIsMp4 = 1;
+                actualFileSize = txSlots[i].txSize;
+                actualBitRate = txSlots[i].txKbps;
+                didTranscode = 1;
+                txSlots[i].state = SYNC_TX_CONSUMED;
             }
-            swprintf(g_statusText, 256, L"⚡ Syncing (%d of %d): %ls - %ls", attemptCount, toSyncCount, t->artist, t->title);
-            InvalidateRect(g_hMainWnd, &rcBottom, FALSE);
-            UpdateWindow(g_hMainWnd);
-            if (g_activeView == VIEW_TRANSFER_QUEUE) {
-                ListView_SetItemText(g_hListView, i, 1, L"⚡ Syncing...");
+            LeaveCriticalSection(&txPool.cs);
+
+            if (announcedWait) {
+                swprintf(g_statusText, 256, L"⚡ Syncing (%d of %d): %ls - %ls", attemptCount, toSyncCount, t->artist, t->title);
+                InvalidateRect(g_hMainWnd, &rcBottom, FALSE);
+                UpdateWindow(g_hMainWnd);
+                if (g_activeView == VIEW_TRANSFER_QUEUE) {
+                    ListView_SetItemText(g_hListView, i, 1, L"⚡ Syncing...");
+                }
             }
         }
 
@@ -3898,6 +4078,22 @@ DWORD WINAPI SyncQueueWorker(LPVOID param) {
         }
     }
 
+    if (txQueuedTotal > 0) {
+        EnterCriticalSection(&txPool.cs);
+        txPool.abortFlag = 1;
+        LeaveCriticalSection(&txPool.cs);
+        if (nTxWorkers > 0) {
+            WaitForMultipleObjects((DWORD)nTxWorkers, hTxWorkers, TRUE, INFINITE);
+            for (int w = 0; w < nTxWorkers; w++) CloseHandle(hTxWorkers[w]);
+        }
+        DeleteCriticalSection(&txPool.cs);
+        for (int j = 0; j < g_queueCount; j++) {
+            if (txSlots[j].state == SYNC_TX_READY && txSlots[j].tempM4aPath[0]) {
+                DeleteFileW(txSlots[j].tempM4aPath);
+            }
+        }
+    }
+    if (txSlots) free(txSlots);
     if (audioChunk) free(audioChunk);
 
     // Entity Revision for Albums (class=4), Album Artists (class=7), Item Artists (class=2)
@@ -4771,6 +4967,13 @@ DWORD WINAPI ApplySortRegimeWorker(LPVOID param) {
     return 0;
 }
 
+#define REENC_PENDING_DL  0
+#define REENC_DOWNLOADED  1
+#define REENC_TRANSCODING 2
+#define REENC_READY_UL    3
+#define REENC_SKIPPED     4
+#define REENC_DONE        5
+
 typedef struct {
     long long itemPid;
     char title[256];
@@ -4780,6 +4983,8 @@ typedef struct {
     char origRemotePath[256];
     char newLocation[64];
     char newRemotePath[256];
+    char localSrcA[MAX_PATH];
+    char localDstA[MAX_PATH];
     long long origSize;
     long long newSize;
     long long durationMs;
@@ -4787,7 +4992,86 @@ typedef struct {
     int bitRate;
     int isLossless;
     int converted;
+    volatile LONG pipeState;
 } ReencodeCand;
+
+typedef struct {
+    ReencodeCand *cands;
+    int candCount;
+    int targetKbps;
+    int allDownloaded;
+    int stop;
+    int activeWorkers;
+    CRITICAL_SECTION cs;
+} ReencodeTxPool;
+
+static DWORD WINAPI ReencodeTxWorkerThread(LPVOID param) {
+    ReencodeTxPool *pool = (ReencodeTxPool *)param;
+    if (!pool) return 0;
+
+    HRESULT hrCo = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int didCoInit = SUCCEEDED(hrCo);
+    HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    int didMf = SUCCEEDED(hrMf);
+
+    while (didMf) {
+        int claimIdx = -1;
+
+        EnterCriticalSection(&pool->cs);
+        if (pool->stop) {
+            LeaveCriticalSection(&pool->cs);
+            break;
+        }
+        for (int i = 0; i < pool->candCount; i++) {
+            if (pool->cands[i].pipeState == REENC_DOWNLOADED) {
+                pool->cands[i].pipeState = REENC_TRANSCODING;
+                claimIdx = i;
+                break;
+            }
+        }
+        int doneWait = (claimIdx < 0 && pool->allDownloaded);
+        LeaveCriticalSection(&pool->cs);
+
+        if (doneWait) break;
+        if (claimIdx < 0) {
+            Sleep(10);
+            continue;
+        }
+
+        ReencodeCand *c = &pool->cands[claimIdx];
+        wchar_t wSrc[MAX_PATH], wDst[MAX_PATH];
+        MultiByteToWideChar(CP_ACP, 0, c->localSrcA, -1, wSrc, MAX_PATH);
+        MultiByteToWideChar(CP_ACP, 0, c->localDstA, -1, wDst, MAX_PATH);
+
+        int txOk = MFTranscodeToM4ACore(wSrc, wDst, (UINT32)(pool->targetKbps * 1000));
+        DeleteFileA(c->localSrcA);
+
+        long long dstSize = 0;
+        WIN32_FILE_ATTRIBUTE_DATA fadDst;
+        if (txOk && GetFileAttributesExA(c->localDstA, GetFileExInfoStandard, &fadDst)) {
+            dstSize = (long long)(((unsigned long long)fadDst.nFileSizeHigh << 32) | fadDst.nFileSizeLow);
+        }
+
+        int keep = (txOk && dstSize > 1024 && (c->isLossless || c->origSize <= 0 || dstSize < c->origSize));
+        EnterCriticalSection(&pool->cs);
+        if (keep) {
+            c->newSize = dstSize;
+            c->pipeState = REENC_READY_UL;
+        } else {
+            DeleteFileA(c->localDstA);
+            c->pipeState = REENC_SKIPPED;
+        }
+        LeaveCriticalSection(&pool->cs);
+    }
+
+    EnterCriticalSection(&pool->cs);
+    pool->activeWorkers--;
+    LeaveCriticalSection(&pool->cs);
+
+    if (didMf) MFShutdown();
+    if (didCoInit) CoUninitialize();
+    return 0;
+}
 
 typedef struct {
     long long *pids;
@@ -5019,78 +5303,164 @@ DWORD WINAPI ReencodeLibraryWorker(LPVOID param) {
     long long bytesBefore = 0;
     long long bytesAfter = 0;
 
+    DWORD procId = GetCurrentProcessId();
     for (int i = 0; i < candCount; i++) {
-        ReencodeCand *c = &cands[i];
-        wchar_t wTitle[128] = {0}, wArtist[128] = {0};
-        MultiByteToWideChar(CP_UTF8, 0, c->title, -1, wTitle, 128);
-        MultiByteToWideChar(CP_UTF8, 0, c->artist, -1, wArtist, 128);
-        double savedMb = (double)(bytesBefore - bytesAfter) / (1024.0 * 1024.0);
-        if (savedMb < 0.0) savedMb = 0.0;
-        swprintf(g_statusText, 256, L"Re-encoding %d/%d to AAC %dk: %ls - %ls (Reclaimed %.1f MB)",
-                 i + 1, candCount, targetKbps, wArtist, wTitle, savedMb);
-        InvalidateRect(g_hMainWnd, NULL, FALSE);
-
-        const char *dot = strrchr(c->origLocation, '.');
+        const char *dot = strrchr(cands[i].origLocation, '.');
         const char *srcExt = (dot && strlen(dot) < 12) ? dot : ".mp3";
-        char localSrcA[MAX_PATH], localDstA[MAX_PATH];
-        snprintf(localSrcA, sizeof(localSrcA), "%sEyeChoons_rsrc_%lu_%d%s", tempPath, GetCurrentProcessId(), i, srcExt);
-        snprintf(localDstA, sizeof(localDstA), "%sEyeChoons_rdst_%lu_%d.m4a", tempPath, GetCurrentProcessId(), i);
-        DeleteFileA(localSrcA);
-        DeleteFileA(localDstA);
-
-        if (!DownloadAfcFile(&sess, c->origRemotePath, localSrcA)) {
-            DeleteFileA(localSrcA);
-            skippedCount++;
-            continue;
-        }
-
-        WIN32_FILE_ATTRIBUTE_DATA fadSrc;
-        if (c->origSize <= 0 && GetFileAttributesExA(localSrcA, GetFileExInfoStandard, &fadSrc)) {
-            c->origSize = (long long)(((unsigned long long)fadSrc.nFileSizeHigh << 32) | fadSrc.nFileSizeLow);
-        }
-
-        wchar_t wSrc[MAX_PATH], wDst[MAX_PATH];
-        MultiByteToWideChar(CP_ACP, 0, localSrcA, -1, wSrc, MAX_PATH);
-        MultiByteToWideChar(CP_ACP, 0, localDstA, -1, wDst, MAX_PATH);
-
-        int txOk = MFTranscodeToM4A(wSrc, wDst, (UINT32)(targetKbps * 1000));
-        DeleteFileA(localSrcA);
-
-        long long dstSize = 0;
-        WIN32_FILE_ATTRIBUTE_DATA fadDst;
-        if (txOk && GetFileAttributesExA(localDstA, GetFileExInfoStandard, &fadDst)) {
-            dstSize = (long long)(((unsigned long long)fadDst.nFileSizeHigh << 32) | fadDst.nFileSizeLow);
-        }
-
-        if (!txOk || dstSize <= 1024 || (!c->isLossless && c->origSize > 0 && dstSize >= c->origSize)) {
-            DeleteFileA(localDstA);
-            skippedCount++;
-            continue;
-        }
-
-        // Generate a fresh 4-letter .m4a location inside the same Fxx folder so Apple Music refreshes cleanly
-        char randChars[5] = {0};
-        for (int attempt = 0; attempt < 8; attempt++) {
-            for (int k = 0; k < 4; ++k) randChars[k] = 'A' + (rand() % 26);
-            snprintf(c->newLocation, sizeof(c->newLocation), "%s.m4a", randChars);
-            if (_stricmp(c->newLocation, c->origLocation) != 0) break;
-        }
-        snprintf(c->newRemotePath, sizeof(c->newRemotePath), "/%s/%s", c->remoteDir, c->newLocation);
-
-        int uploaded = UploadAfcFile(&sess, localDstA, c->newRemotePath);
-        DeleteFileA(localDstA);
-        if (!uploaded) {
-            Apple_AfcRemovePath(&sess, c->newRemotePath);
-            skippedCount++;
-            continue;
-        }
-
-        c->newSize = dstSize;
-        c->converted = 1;
-        convertedCount++;
-        bytesBefore += c->origSize;
-        bytesAfter += c->newSize;
+        snprintf(cands[i].localSrcA, sizeof(cands[i].localSrcA), "%sEyeChoons_rsrc_%lu_%d%s", tempPath, procId, i, srcExt);
+        snprintf(cands[i].localDstA, sizeof(cands[i].localDstA), "%sEyeChoons_rdst_%lu_%d.m4a", tempPath, procId, i);
+        DeleteFileA(cands[i].localSrcA);
+        DeleteFileA(cands[i].localDstA);
+        cands[i].pipeState = REENC_PENDING_DL;
     }
+
+    ReencodeTxPool txPool;
+    memset(&txPool, 0, sizeof(txPool));
+    txPool.cands = cands;
+    txPool.candCount = candCount;
+    txPool.targetKbps = targetKbps;
+    InitializeCriticalSection(&txPool.cs);
+
+    int wantWorkers = GetOptimalTranscodeWorkers(candCount);
+    int maxInFlight = wantWorkers * 3;
+    HANDLE hWorkers[8] = {0};
+    int nWorkers = 0;
+    txPool.activeWorkers = wantWorkers;
+    for (int w = 0; w < wantWorkers; w++) {
+        hWorkers[nWorkers] = CreateThread(NULL, 0, ReencodeTxWorkerThread, &txPool, 0, NULL);
+        if (hWorkers[nWorkers]) {
+            nWorkers++;
+        } else {
+            EnterCriticalSection(&txPool.cs);
+            txPool.activeWorkers--;
+            LeaveCriticalSection(&txPool.cs);
+        }
+    }
+
+    int nextDlIdx = 0;
+    int resolvedCount = 0;
+    while (resolvedCount < candCount) {
+        int ulIdx = -1;
+        int inFlight = 0;
+        int workersLeft = 0;
+
+        EnterCriticalSection(&txPool.cs);
+        for (int j = 0; j < candCount; j++) {
+            LONG st = cands[j].pipeState;
+            if (st == REENC_SKIPPED) {
+                cands[j].pipeState = REENC_DONE;
+                skippedCount++;
+                resolvedCount++;
+            } else if (st == REENC_READY_UL && ulIdx < 0) {
+                ulIdx = j;
+            }
+            if (st == REENC_DOWNLOADED || st == REENC_TRANSCODING || st == REENC_READY_UL) {
+                inFlight++;
+            }
+        }
+        workersLeft = txPool.activeWorkers;
+        LeaveCriticalSection(&txPool.cs);
+
+        if (ulIdx >= 0) {
+            ReencodeCand *c = &cands[ulIdx];
+            char randChars[5] = {0};
+            for (int attempt = 0; attempt < 8; attempt++) {
+                for (int k = 0; k < 4; ++k) randChars[k] = 'A' + (rand() % 26);
+                snprintf(c->newLocation, sizeof(c->newLocation), "%s.m4a", randChars);
+                if (_stricmp(c->newLocation, c->origLocation) != 0) break;
+            }
+            snprintf(c->newRemotePath, sizeof(c->newRemotePath), "/%s/%s", c->remoteDir, c->newLocation);
+
+            int uploaded = UploadAfcFile(&sess, c->localDstA, c->newRemotePath);
+            DeleteFileA(c->localDstA);
+            if (uploaded) {
+                c->converted = 1;
+                convertedCount++;
+                bytesBefore += c->origSize;
+                bytesAfter += c->newSize;
+            } else {
+                Apple_AfcRemovePath(&sess, c->newRemotePath);
+                skippedCount++;
+            }
+
+            EnterCriticalSection(&txPool.cs);
+            c->pipeState = REENC_DONE;
+            LeaveCriticalSection(&txPool.cs);
+            resolvedCount++;
+
+            double savedMb = (double)(bytesBefore - bytesAfter) / (1024.0 * 1024.0);
+            if (savedMb < 0.0) savedMb = 0.0;
+            swprintf(g_statusText, 256, L"Re-encoding (%dx parallel) %d/%d AAC %dk | Reclaimed %.1f MB",
+                     nWorkers > 0 ? nWorkers : 1, resolvedCount, candCount, targetKbps, savedMb);
+            InvalidateRect(g_hMainWnd, NULL, FALSE);
+            continue;
+        }
+
+        if (nextDlIdx < candCount && inFlight < maxInFlight) {
+            ReencodeCand *c = &cands[nextDlIdx++];
+            wchar_t wTitle[128] = {0}, wArtist[128] = {0};
+            MultiByteToWideChar(CP_UTF8, 0, c->title, -1, wTitle, 128);
+            MultiByteToWideChar(CP_UTF8, 0, c->artist, -1, wArtist, 128);
+            double savedMb = (double)(bytesBefore - bytesAfter) / (1024.0 * 1024.0);
+            if (savedMb < 0.0) savedMb = 0.0;
+            swprintf(g_statusText, 256, L"Re-encoding (%dx parallel) %d/%d AAC %dk: %ls - %ls (%.1f MB saved)",
+                     nWorkers > 0 ? nWorkers : 1, resolvedCount + 1, candCount, targetKbps, wArtist, wTitle, savedMb);
+            InvalidateRect(g_hMainWnd, NULL, FALSE);
+
+            int dlOk = DownloadAfcFile(&sess, c->origRemotePath, c->localSrcA);
+            if (dlOk && c->origSize <= 0) {
+                WIN32_FILE_ATTRIBUTE_DATA fadSrc;
+                if (GetFileAttributesExA(c->localSrcA, GetFileExInfoStandard, &fadSrc)) {
+                    c->origSize = (long long)(((unsigned long long)fadSrc.nFileSizeHigh << 32) | fadSrc.nFileSizeLow);
+                }
+            }
+
+            EnterCriticalSection(&txPool.cs);
+            if (dlOk) {
+                c->pipeState = REENC_DOWNLOADED;
+            } else {
+                DeleteFileA(c->localSrcA);
+                c->pipeState = REENC_DONE;
+                skippedCount++;
+                resolvedCount++;
+            }
+            if (nextDlIdx >= candCount) {
+                txPool.allDownloaded = 1;
+            }
+            LeaveCriticalSection(&txPool.cs);
+            continue;
+        }
+
+        if (workersLeft <= 0 && nextDlIdx >= candCount) {
+            // Drain any remaining unuploaded/unskipped states if workers exited early
+            EnterCriticalSection(&txPool.cs);
+            int anyPending = 0;
+            for (int j = 0; j < candCount; j++) {
+                LONG st = cands[j].pipeState;
+                if (st == REENC_READY_UL || st == REENC_SKIPPED) anyPending = 1;
+                else if (st == REENC_DOWNLOADED || st == REENC_TRANSCODING) {
+                    DeleteFileA(cands[j].localSrcA);
+                    DeleteFileA(cands[j].localDstA);
+                    cands[j].pipeState = REENC_DONE;
+                    skippedCount++;
+                    resolvedCount++;
+                }
+            }
+            LeaveCriticalSection(&txPool.cs);
+            if (!anyPending) break;
+        }
+        Sleep(10);
+    }
+
+    EnterCriticalSection(&txPool.cs);
+    txPool.stop = 1;
+    txPool.allDownloaded = 1;
+    LeaveCriticalSection(&txPool.cs);
+    if (nWorkers > 0) {
+        WaitForMultipleObjects((DWORD)nWorkers, hWorkers, TRUE, INFINITE);
+        for (int w = 0; w < nWorkers; w++) CloseHandle(hWorkers[w]);
+    }
+    DeleteCriticalSection(&txPool.cs);
 
     int upDbOk = 0;
     if (convertedCount > 0) {
