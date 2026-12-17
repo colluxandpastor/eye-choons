@@ -2061,12 +2061,18 @@ static int GetOptimalTranscodeWorkers(int totalItems) {
 static int MFTranscodeToM4ACore(const wchar_t *srcPath, const wchar_t *dstPath, UINT32 targetBitrateBps) {
     IMFSourceReader *pReader = NULL;
     IMFSinkWriter *pWriter = NULL;
+    IMFAttributes *pAttr = NULL;
     IMFMediaType *pPcmReq = NULL;
     IMFMediaType *pPcmActual = NULL;
     IMFMediaType *pOutType = NULL;
     DWORD streamIdx = 0;
 
-    HRESULT hr = MFCreateSourceReaderFromURL(srcPath, NULL, &pReader);
+    if (SUCCEEDED(MFCreateAttributes(&pAttr, 2)) && pAttr) {
+        IMFAttributes_SetUINT32(pAttr, &MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+        IMFAttributes_SetUINT32(pAttr, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    }
+
+    HRESULT hr = MFCreateSourceReaderFromURL(srcPath, pAttr, &pReader);
     if (FAILED(hr)) goto cleanup;
 
     hr = IMFSourceReader_SetStreamSelection(pReader, MF_SOURCE_READER_ALL_STREAMS, FALSE);
@@ -2081,6 +2087,8 @@ static int MFTranscodeToM4ACore(const wchar_t *srcPath, const wchar_t *dstPath, 
     IMFMediaType_SetUINT32(pPcmReq, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
     IMFMediaType_SetUINT32(pPcmReq, &MF_MT_AUDIO_NUM_CHANNELS, 2);
     IMFMediaType_SetUINT32(pPcmReq, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+    IMFMediaType_SetUINT32(pPcmReq, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+    IMFMediaType_SetUINT32(pPcmReq, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 44100 * 4);
     hr = IMFSourceReader_SetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, pPcmReq);
     if (FAILED(hr)) goto cleanup;
 
@@ -2093,7 +2101,7 @@ static int MFTranscodeToM4ACore(const wchar_t *srcPath, const wchar_t *dstPath, 
     if (ch > 2) ch = 2;
     if (sr != 44100 && sr != 48000) sr = 44100;
 
-    hr = MFCreateSinkWriterFromURL(dstPath, NULL, NULL, &pWriter);
+    hr = MFCreateSinkWriterFromURL(dstPath, NULL, pAttr, &pWriter);
     if (FAILED(hr)) goto cleanup;
 
     hr = MFCreateMediaType(&pOutType);
@@ -2139,6 +2147,7 @@ cleanup:
     if (pOutType) IMFMediaType_Release(pOutType);
     if (pPcmActual) IMFMediaType_Release(pPcmActual);
     if (pPcmReq) IMFMediaType_Release(pPcmReq);
+    if (pAttr) IMFAttributes_Release(pAttr);
     if (pWriter) IMFSinkWriter_Release(pWriter);
     if (pReader) IMFSourceReader_Release(pReader);
     return SUCCEEDED(hr);
@@ -4218,14 +4227,15 @@ static int DownloadAfcFile(AppleSession *pSess, const char *remotePath, const ch
         Apple_AfcCloseFile(pSess, h);
         return 0;
     }
-    char *buf = (char*)malloc(65536);
+    const unsigned long long dlChunk = 1048576ULL; // 1 MB AFC reads for high USB throughput
+    char *buf = (char*)malloc((size_t)dlChunk);
     if (!buf) {
         fclose(fp);
         Apple_AfcCloseFile(pSess, h);
         return 0;
     }
     unsigned long long nRead = 0;
-    while (Apple_AfcReadFile(pSess, h, buf, 65536, &nRead) == 0 && nRead > 0) {
+    while (Apple_AfcReadFile(pSess, h, buf, dlChunk, &nRead) == 0 && nRead > 0) {
         fwrite(buf, 1, (size_t)nRead, fp);
         nRead = 0;
     }
@@ -4243,7 +4253,8 @@ static int UploadAfcFile(AppleSession *pSess, const char *localPath, const char 
         fclose(fp);
         return 0;
     }
-    char *buf = (char*)malloc(65536);
+    const size_t ulChunk = 262144;
+    char *buf = (char*)malloc(ulChunk);
     if (!buf) {
         fclose(fp);
         Apple_AfcCloseFile(pSess, h);
@@ -4251,7 +4262,7 @@ static int UploadAfcFile(AppleSession *pSess, const char *localPath, const char 
     }
     size_t r = 0;
     int ok = 1;
-    while ((r = fread(buf, 1, 65536, fp)) > 0) {
+    while ((r = fread(buf, 1, ulChunk, fp)) > 0) {
         if (Apple_AfcWriteFile(pSess, h, buf, (unsigned long long)r) != 0) {
             ok = 0;
             break;
@@ -5322,7 +5333,7 @@ DWORD WINAPI ReencodeLibraryWorker(LPVOID param) {
     InitializeCriticalSection(&txPool.cs);
 
     int wantWorkers = GetOptimalTranscodeWorkers(candCount);
-    int maxInFlight = wantWorkers * 3;
+    int maxInFlight = wantWorkers * 2;
     HANDLE hWorkers[8] = {0};
     int nWorkers = 0;
     txPool.activeWorkers = wantWorkers;

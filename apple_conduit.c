@@ -46,6 +46,13 @@ static SOCKET usbmux_connect_port(int devId, unsigned short port) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return INVALID_SOCKET;
     set_socket_timeouts(s, 15000);
+    {
+        BOOL nodelay = TRUE;
+        int sockBuf = 2 * 1024 * 1024;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&sockBuf, sizeof(sockBuf));
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&sockBuf, sizeof(sockBuf));
+    }
     struct sockaddr_in sin = {0};
     sin.sin_family = AF_INET;
     sin.sin_port = htons(27015);
@@ -619,15 +626,16 @@ int Apple_AfcReadFile(AppleSession *sess, unsigned long long handle, void *buffe
     if (!sess || sess->sAfc == INVALID_SOCKET || !handle || !buffer || !outRead) return -1;
     *outRead = 0;
 
-    unsigned long long readArgs[2] = { handle, len };
-    unsigned long long afcHdr[5];
-    afcHdr[0] = 0x4141504C36414643ULL;
-    afcHdr[1] = 40 + 16;
-    afcHdr[2] = 40 + 16;
-    afcHdr[3] = sess->afcSeq++;
-    afcHdr[4] = 0x0F; // AFC_OP_READ
+    unsigned long long pkt[7];
+    pkt[0] = 0x4141504C36414643ULL;
+    pkt[1] = 40 + 16;
+    pkt[2] = 40 + 16;
+    pkt[3] = sess->afcSeq++;
+    pkt[4] = 0x0F; // AFC_OP_READ
+    pkt[5] = handle;
+    pkt[6] = len;
 
-    if (send_exact(sess->sAfc, (char*)afcHdr, 40) != 0 || send_exact(sess->sAfc, (char*)readArgs, 16) != 0) return -1;
+    if (send_exact(sess->sAfc, (char*)pkt, 56) != 0) return -1;
 
     unsigned long long resHdr[5];
     if (recv_exact(sess->sAfc, (char*)resHdr, 40) != 40) return -1;
@@ -638,6 +646,7 @@ int Apple_AfcReadFile(AppleSession *sess, unsigned long long handle, void *buffe
 
     int dataLen = (int)(resHdr[1] - 40);
     if (dataLen > 0) {
+        if ((unsigned long long)dataLen > len) return -1;
         if (recv_exact(sess->sAfc, (char*)buffer, dataLen) != dataLen) return -1;
     }
     *outRead = (unsigned long long)dataLen;
@@ -647,21 +656,22 @@ int Apple_AfcReadFile(AppleSession *sess, unsigned long long handle, void *buffe
 int Apple_AfcWriteFile(AppleSession *sess, unsigned long long handle, const void *data, unsigned long long len) {
     if (!sess || sess->sAfc == INVALID_SOCKET || !handle || !data) return -1;
 
-    // Stream in chunks of up to 64KB
+    // Coalesce AFC write header + 64KB chunk into a single TCP send to eliminate Nagle/Delayed-ACK stalls
     const char *pData = (const char*)data;
     unsigned long long rem = len;
+    char pkt[48 + 65536];
     while (rem > 0) {
         unsigned long long chunk = (rem > 65536) ? 65536 : rem;
-        unsigned long long afcHdr[5];
-        afcHdr[0] = 0x4141504C36414643ULL;
-        afcHdr[1] = 48 + chunk;
-        afcHdr[2] = 48;
-        afcHdr[3] = sess->afcSeq++;
-        afcHdr[4] = 0x10; // AFC_OP_WRITE
+        unsigned long long *hdr = (unsigned long long *)pkt;
+        hdr[0] = 0x4141504C36414643ULL;
+        hdr[1] = 48 + chunk;
+        hdr[2] = 48;
+        hdr[3] = sess->afcSeq++;
+        hdr[4] = 0x10; // AFC_OP_WRITE
+        memcpy(pkt + 40, &handle, 8);
+        memcpy(pkt + 48, pData, (size_t)chunk);
 
-        if (send_exact(sess->sAfc, (char*)afcHdr, 40) != 0 ||
-            send_exact(sess->sAfc, (char*)&handle, 8) != 0 ||
-            send_exact(sess->sAfc, pData, (int)chunk) != 0) {
+        if (send_exact(sess->sAfc, pkt, (int)(48 + chunk)) != 0) {
             return -1;
         }
 
